@@ -12,6 +12,23 @@ The `rusttier` crate provides a single-owner native node and an async `NodeRunti
 
 Use `NodeRuntime` with an async application that owns its sockets and storage. The synchronous `Node` and `Host` interfaces let an application drive the core directly when it owns the event loop. The [SDK crate docs](../crates/rusttier/src/lib.rs) show how to start and shut down a node.
 
+## Rust SDK archives
+
+Tagged GitHub releases include the Cargo source archives for `rusttier`,
+`rusttier-sys`, `rusttier-linux`, and `rusttier-macos`. CI packages them
+with Cargo and checks the source revision before they enter the release
+checksum list. The `rusttier-sys` archive bundles the pinned native core
+and its notices. Build it with the platform's C++ toolchain and libclang.
+
+Use `rusttier` for the node runtime on macOS and iOS. macOS hosts can
+add `rusttier-macos` for utun support. See the [Apple host guide](apple.md)
+for target and Xcode setup.
+
+Registry publication is a separate step. Publish `rusttier-sys` and
+`rusttier-linux` first, then `rusttier`, then `rusttier-macos`. Use the
+same source tag and wait for each dependency version to appear in the
+registry before publishing its dependents.
+
 ## C SDK
 
 `rusttier-ffi` exposes the synchronous node interface through [RustTierOne.h](../crates/rusttier-ffi/include/RustTierOne.h). The shared library exports `RT_Node_*` and reports its ABI version through `RT_abiVersion()`. The upper 16 bits identify the ABI major version. Check it before using a library found at runtime. `RT_coreVersion()` reports the linked ZeroTier core separately.
@@ -72,7 +89,7 @@ An uncapped independent Moon TCP download uses the local receive window starting
 | --- | --- | --- |
 | Linux | `librusttierone.so` | x64 and ARM64 |
 | Android | `librusttierone.so` | ARM64 |
-| macOS | `librusttierone.dylib` | ARM64 |
+| macOS | `librusttierone.dylib` | Build from source on ARM64 |
 | Windows MSVC | `rusttierone.dll` with `rusttierone.lib` | x64 |
 
 Build and stage the SDK on Linux with the following commands. For macOS or Windows, use `macos` or `windows` as the staging platform. For Android, set up the [NDK and linker](cross-compilation.md#android-embedding), pass the configured Rust target to Cargo, and stage from `target/<target>/release` using `android`.
@@ -83,7 +100,7 @@ python3 packaging/sdk/stage.py linux target/release target/c-sdk
 sh tests/c-abi.sh target/c-sdk
 ```
 
-GitHub Releases collect the same tested SDK ZIPs as branch CI. Each archive named `rusttier-one-c-sdk-v<version>-<target>.zip` includes `include/RustTierOne.h`, the matching library, licenses, and a `manifest.json` with the source commit, C ABI and core versions, and file hashes. Release assets are listed in `SHA256SUMS`. Use `linux-x86_64-gnu` or `linux-aarch64-gnu` for Linux, `macos-arm64` for macOS, `windows-x64-msvc` for Windows, or `android-arm64-v8a` for Android.
+Tagged releases include the tested C SDK ZIPs for `linux-x86_64-gnu`, `linux-aarch64-gnu`, `windows-x64-msvc`, and `android-arm64-v8a`. Each archive named `rusttier-one-c-sdk-v<version>-<target>.zip` includes `include/RustTierOne.h`, the matching library, licenses, and a `manifest.json` with the source commit, C ABI and core versions, and file hashes. Release assets are listed in `SHA256SUMS`. On macOS, use the source build above. The local `macos-arm64` ZIP target is checked in the optional Apple packaging job.
 
 Link C or C++ clients with the header in `include/` and the library in `lib/` on Linux and macOS. On Windows, make the SDK's `bin/rusttierone.dll` available to the application and link `lib/rusttierone.lib`. On Android, use the library in `jniLibs/arm64-v8a/`. The [C example exercised by CI](../tests/c-abi.c) covers configuring the callback table, joining a network, querying its state, and cleaning up owned snapshots.
 

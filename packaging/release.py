@@ -6,7 +6,7 @@ import gzip
 import hashlib
 from io import BytesIO
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 from shutil import copyfile
 import subprocess
@@ -24,6 +24,7 @@ OPENWRT_ARCHES = ("x86_64", "aarch64_generic", "aarch64_cortex-a53")
 PROGRAMS = ("rusttier-one", "rusttier-cli", "rusttier-idtool")
 SDK_LICENSES = ("LICENSE", "LICENSE-MPL.txt", "UPSTREAM.md")
 ANDROID_ABIS = ("arm64-v8a", "x86_64")
+ANDROID_ARCHES = ("arm64", "x86_64")
 ANDROID_JNI = "libRustTierOneJNI.so"
 ANDROID_MODULES = ("sdk", "ui", "perapp", "sdk-ui")
 ANDROID_DOCS = ("README.md", "README.zh-CN.md", "THIRD_PARTY_NOTICES")
@@ -34,6 +35,8 @@ LIBRARIES = {
     "macos-arm64": ("lib/librusttierone.dylib",),
     "windows-x64-msvc": ("bin/rusttierone.dll", "lib/rusttierone.lib"),
 }
+RELEASE_C_SDK_TARGETS = (*GNU_LINUX_TARGETS, "android-arm64-v8a", "windows-x64-msvc")
+RUST_SDK_CRATES = ("rusttier", "rusttier-sys", "rusttier-linux", "rusttier-macos")
 
 
 def version():
@@ -83,7 +86,7 @@ def require_clean_source(expected):
 
 
 def manifest(target, files, source):
-    core_header = (ROOT / "vendor/zerotier-one/version.h").read_text(encoding="utf-8")
+    core_header = (ROOT / "crates/rusttier-sys/vendor/zerotier-one/version.h").read_text(encoding="utf-8")
     core_version = ".".join(
         re.search(rf"^#define ZEROTIER_ONE_VERSION_{part}\s+([0-9]+)", core_header, re.M)[1]
         for part in ("MAJOR", "MINOR", "REVISION")
@@ -186,8 +189,8 @@ def unpack_sdk(target, source, output):
 def android_sources():
     files = {
         "LICENSE": (ROOT / "LICENSE").read_bytes(),
-        "LICENSE-MPL.txt": (ROOT / "vendor/zerotier-one/LICENSE-MPL.txt").read_bytes(),
-        "UPSTREAM.md": (ROOT / "vendor/zerotier-one/UPSTREAM.md").read_bytes(),
+        "LICENSE-MPL.txt": (ROOT / "crates/rusttier-sys/vendor/zerotier-one/LICENSE-MPL.txt").read_bytes(),
+        "UPSTREAM.md": (ROOT / "crates/rusttier-sys/vendor/zerotier-one/UPSTREAM.md").read_bytes(),
     }
     for name in ANDROID_DOCS:
         files[name] = (ROOT / "docs/android-sdk" / name).read_bytes()
@@ -321,8 +324,8 @@ def package_linux(target, binaries, output):
     files.update({
         "README.txt": ROOT / "packaging/linux" / readme,
         "LICENSE": ROOT / "LICENSE",
-        "LICENSE-MPL.txt": ROOT / "vendor/zerotier-one/LICENSE-MPL.txt",
-        "UPSTREAM.md": ROOT / "vendor/zerotier-one/UPSTREAM.md",
+        "LICENSE-MPL.txt": ROOT / "crates/rusttier-sys/vendor/zerotier-one/LICENSE-MPL.txt",
+        "UPSTREAM.md": ROOT / "crates/rusttier-sys/vendor/zerotier-one/UPSTREAM.md",
     })
     output.mkdir(parents=True, exist_ok=True)
     # TarInfo already uses the epoch. The outer gzip header would otherwise
@@ -340,25 +343,101 @@ def package_linux(target, binaries, output):
                 archive.addfile(info, stream)
 
 
-def collect(incoming, output, tag, source):
+def check_crate(path, name, source):
+    package = f"{name}-{version()}"
+    with tarfile.open(path, "r:gz") as archive:
+        files = {}
+        for member in archive:
+            parts = PurePosixPath(member.name).parts
+            if not member.isfile() or len(parts) < 2 or parts[0] != package or ".." in parts:
+                raise ValueError(f"{path.name}: invalid crate entry {member.name}")
+            relative = "/".join(parts[1:])
+            if relative in files:
+                raise ValueError(f"{path.name}: duplicate crate entry {relative}")
+            files[relative] = member
+
+        required = {"Cargo.toml", ".cargo_vcs_info.json", "LICENSE", "README.md", "src/lib.rs"}
+        if name == "rusttier-sys":
+            required.update({
+                "build.rs", "wrapper.h", "THIRD-PARTY-NOTICES.txt",
+                "vendor/zerotier-one/Makefile", "vendor/zerotier-one/objects.mk",
+                "vendor/zerotier-one/UPSTREAM.md", "vendor/zerotier-one/LICENSE-MPL.txt",
+            })
+        if missing := required - files.keys():
+            raise ValueError(f"{path.name}: missing crate files {sorted(missing)}")
+
+        metadata = tomllib.loads(archive.extractfile(files["Cargo.toml"]).read().decode())
+        vcs = json.load(archive.extractfile(files[".cargo_vcs_info.json"]))
+        if (
+            metadata["package"]["name"] != name
+            or metadata["package"]["version"] != version()
+            or vcs["git"]["sha1"] != source
+            or vcs["git"].get("dirty", False)
+            or vcs["path_in_vcs"] != f"crates/{name}"
+        ):
+            raise ValueError(f"{path.name}: invalid crate provenance")
+
+
+def linux_installer_names(files, release_version):
+    version_pattern = re.escape(release_version)
+    package_pattern = r"(?P<package>rusttier-(?:one|desktop))"
+    formats = {
+        "deb": (rf"{package_pattern}_{version_pattern}-[1-9]\d*_(?P<arch>amd64|arm64)\.deb", ("amd64", "arm64")),
+        "rpm": (rf"{package_pattern}-{version_pattern}-[1-9]\d*(?:\.[a-zA-Z0-9_]+)*\.(?P<arch>x86_64|aarch64)\.rpm",
+                ("x86_64", "aarch64")),
+        "pacman": (rf"{package_pattern}-{version_pattern}-[1-9]\d*(?:\.\d+)?-(?P<arch>x86_64|aarch64)\.pkg\.tar\.zst",
+                   ("x86_64", "aarch64")),
+    }
+    installers = set()
+    for kind, (pattern, arches) in formats.items():
+        found = {}
+        for name in files:
+            match = re.fullmatch(pattern, name)
+            if match:
+                key = match["package"], match["arch"]
+                if key in found:
+                    raise ValueError(f"duplicate Linux {kind} package: {found[key]}, {name}")
+                found[key] = name
+        required = {(f"rusttier-{component}", arch) for component in ("one", "desktop") for arch in arches}
+        if missing := required - found.keys():
+            raise ValueError(f"missing Linux {kind} packages: {sorted(missing)}")
+        installers.update(found.values())
+    return installers
+
+
+def collect(incoming, output, tag, source, *, unsigned_android=False):
     require_clean_source(source)
-    if tag is not None and tag != f"v{version()}":
-        raise ValueError(f"tag {tag} must match workspace version v{version()}")
-    targets = {sdk_name(target): target for target in LIBRARIES}
-    package_version = f"{version()}-r1"
+    release_version = version()
+    if tag is not None and tag != f"v{release_version}":
+        raise ValueError(f"tag {tag} must match workspace version v{release_version}")
+    targets = {sdk_name(target): target for target in RELEASE_C_SDK_TARGETS}
+    package_version = f"{release_version}-r1"
     openwrt = {
         name
         for arch in OPENWRT_ARCHES
         for name in (f"rusttier-one_{package_version}_{arch}.ipk", f"rusttier-one-{package_version}-{arch}.apk")
     }
     android = {android_sdk_name(abi): abi for abi in ANDROID_ABIS}
-    expected = targets.keys() | {linux_name(target) for target in LINUX_TARGETS} | openwrt | android.keys()
+    crates = {f"{name}-{release_version}.crate": name for name in RUST_SDK_CRATES}
+    windows = {f"RustTierOne-{release_version}-x64-{language}.msi" for language in ("en-US", "zh-CN")}
+    kernelsu = {f"rusttier-one-v{release_version}-android-{arch}-kernelsu.zip" for arch in ANDROID_ARCHES}
+    suffix = "-unsigned.apk" if unsigned_android else ".apk"
+    apps = {
+        f"rusttier-one-v{release_version}-android-{arch}{flavor}-release{suffix}"
+        for arch in ANDROID_ARCHES
+        for flavor in ("", "-ksu")
+    }
     found = {}
     for path in incoming.rglob("*"):
         if path.is_file():
             if path.name in found:
                 raise ValueError(f"duplicate release asset {path.name}")
             found[path.name] = path
+    expected = (
+        targets.keys() | {linux_name(target) for target in LINUX_TARGETS}
+        | openwrt | android.keys() | crates.keys() | windows | kernelsu | apps
+        | linux_installer_names(found, release_version)
+    )
     if found.keys() != expected:
         raise ValueError(
             f"release assets differ: missing {sorted(expected - found.keys())}, "
@@ -367,6 +446,8 @@ def collect(incoming, output, tag, source):
 
     for name, target in targets.items():
         read_sdk(target, found[name], release_source=source)
+    for filename, name in crates.items():
+        check_crate(found[filename], name, source)
     shared = None
     for name, abi in android.items():
         files = read_android_sdk(found[name], release_source=source, expected_abi=abi)
@@ -405,10 +486,11 @@ def main():
     gather.add_argument("output", type=Path)
     gather.add_argument("--tag")
     gather.add_argument("--source-commit", required=True)
+    gather.add_argument("--unsigned-android", action="store_true", help="collect the CI bundle before APK signing")
     args = parser.parse_args()
     try:
         if args.command == "collect":
-            collect(args.input, args.output, args.tag, args.source_commit)
+            collect(args.input, args.output, args.tag, args.source_commit, unsigned_android=args.unsigned_android)
         elif args.command == "android-sdk":
             package_android_sdk(args.repository, args.hosted, args.output)
         elif args.command == "unpack-android-sdk":
@@ -416,7 +498,7 @@ def main():
         else:
             actions = {"sdk": package_sdk, "unpack-sdk": unpack_sdk, "linux": package_linux}
             actions[args.command](args.target, args.input, args.output)
-    except (OSError, ValueError, BadZipFile, ElementTree.ParseError, KeyError) as error:
+    except (OSError, ValueError, BadZipFile, tarfile.TarError, ElementTree.ParseError, KeyError) as error:
         parser.exit(1, f"{error}\n")
 
 

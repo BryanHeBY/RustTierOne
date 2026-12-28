@@ -1,5 +1,6 @@
 """Focused SDK ZIP regressions using inert synthetic library bytes."""
 
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase, main, mock
@@ -232,14 +233,14 @@ class AndroidSdkReleaseTests(TestCase):
                 release.write_zip(path, changed)
                 release.read_android_sdk(path)
 
-    def test_release_collect_requires_android_sdk_from_the_same_commit(self):
+    def test_release_collect_requires_complete_assets_from_the_same_commit(self):
         for name in (*release.SDK_LICENSES, release.HEADER):
             path = self.root / name
             path.parent.mkdir(exist_ok=True)
             path.write_bytes((release.ROOT / "crates/rusttier-ffi" / name).read_bytes()
                              if name == release.HEADER else b"license")
-        for target, libs in release.LIBRARIES.items():
-            for lib in libs:
+        for target in ("linux-x86_64-gnu", "linux-aarch64-gnu", "android-arm64-v8a", "windows-x64-msvc"):
+            for lib in release.LIBRARIES[target]:
                 path = self.root / ("lib/librusttierone.so" if target.startswith("android-") else lib)
                 path.parent.mkdir(exist_ok=True)
                 path.write_bytes(b"library")
@@ -249,6 +250,48 @@ class AndroidSdkReleaseTests(TestCase):
         for arch in release.OPENWRT_ARCHES:
             (self.incoming / f"rusttier-one_{self.ver}-r1_{arch}.ipk").touch()
             (self.incoming / f"rusttier-one-{self.ver}-r1-{arch}.apk").touch()
+        installers = set()
+        for component in ("one", "desktop"):
+            package = f"rusttier-{component}"
+            installers.update(f"{package}_{self.ver}-4_{arch}.deb" for arch in ("amd64", "arm64"))
+            for arch in ("x86_64", "aarch64"):
+                installers.add(f"{package}-{self.ver}-3.{arch}.rpm")
+                installers.add(f"{package}-{self.ver}-3-{arch}.pkg.tar.zst")
+        installers.update(f"RustTierOne-{self.ver}-x64-{lang}.msi" for lang in ("en-US", "zh-CN"))
+        apps = set()
+        for arch in ("arm64", "x86_64"):
+            installers.add(f"rusttier-one-v{self.ver}-android-{arch}-kernelsu.zip")
+            apps.update(
+                f"rusttier-one-v{self.ver}-android-{arch}{suffix}-release.apk"
+                for suffix in ("", "-ksu")
+            )
+        for name in installers | apps:
+            (self.incoming / name).touch()
+        crate_paths = []
+        for name in ("rusttier", "rusttier-sys", "rusttier-linux", "rusttier-macos"):
+            package = f"{name}-{self.ver}"
+            path = self.incoming / f"{package}.crate"
+            files = {
+                "Cargo.toml": f'[package]\nname = "{name}"\nversion = "{self.ver}"\n'.encode(),
+                ".cargo_vcs_info.json": json.dumps({
+                    "git": {"sha1": COMMIT}, "path_in_vcs": f"crates/{name}",
+                }).encode(),
+                **dict.fromkeys(("LICENSE", "README.md", "src/lib.rs"), b"fixture"),
+            }
+            if name == "rusttier-sys":
+                files.update(dict.fromkeys((
+                    "build.rs", "wrapper.h", "THIRD-PARTY-NOTICES.txt",
+                    "vendor/zerotier-one/Makefile", "vendor/zerotier-one/objects.mk",
+                    "vendor/zerotier-one/LICENSE-MPL.txt", "vendor/zerotier-one/UPSTREAM.md",
+                ), b"fixture"))
+            with tarfile.open(path, "w:gz") as archive:
+                for relative, data in files.items():
+                    entry = tarfile.TarInfo(f"{package}/{relative}")
+                    entry.size = len(data)
+                    archive.addfile(entry, BytesIO(data))
+            crate_paths.append(path)
+            with self.assertRaisesRegex(ValueError, "crate provenance"):
+                release.check_crate(path, name, "b" * 40)
         dist = self.root / "dist"
         with mock.patch.object(release, "revision", return_value="b" * 40):
             self.package()
@@ -256,9 +299,37 @@ class AndroidSdkReleaseTests(TestCase):
             release.collect(self.incoming, dist, f"v{self.ver}", COMMIT)
         self.package()
         release.collect(self.incoming, dist, f"v{self.ver}", COMMIT)
-        for path in self.paths.values():
+        self.assertEqual(len(list(dist.iterdir())), 41)  # 40 assets plus SHA256SUMS
+        for path in (*self.paths.values(), *crate_paths):
             digest = hashlib.sha256(path.read_bytes()).hexdigest()
             self.assertIn(f"{digest}  {path.name}\n", (dist / "SHA256SUMS").read_text())
+        for name in installers | apps:
+            self.assertTrue((dist / name).is_file(), name)
+
+        duplicate = self.incoming / f"rusttier-one_{self.ver}-3_amd64.deb"
+        duplicate.touch()
+        with self.assertRaisesRegex(ValueError, "duplicate Linux deb"):
+            release.collect(self.incoming, dist, f"v{self.ver}", COMMIT)
+        duplicate.unlink()
+
+        for name in apps:
+            (self.incoming / name).rename(self.incoming / name.replace(".apk", "-unsigned.apk"))
+        with self.assertRaisesRegex(ValueError, "unexpected .*release-unsigned.apk"):
+            release.collect(self.incoming, dist, f"v{self.ver}", COMMIT)
+        candidate = self.root / "candidate"
+        release.collect(self.incoming, candidate, f"v{self.ver}", COMMIT, unsigned_android=True)
+        self.assertEqual(len(list(candidate.glob("*-release-unsigned.apk"))), 4)
+        for name in apps:
+            (self.incoming / name.replace(".apk", "-unsigned.apk")).rename(self.incoming / name)
+
+        # macOS SDKs can be packaged locally. They are outside the tagged release.
+        macos_lib = self.root / "lib/librusttierone.dylib"
+        macos_lib.write_bytes(b"library")
+        release.package_sdk("macos-arm64", self.root, self.incoming)
+        macos_archive = self.incoming / release.sdk_name("macos-arm64")
+        with self.assertRaisesRegex(ValueError, r"unexpected .*macos-arm64\.zip"):
+            release.collect(self.incoming, dist, f"v{self.ver}", COMMIT)
+        macos_archive.unlink()
 
         arm, x86 = self.paths.values()
         x86.unlink()

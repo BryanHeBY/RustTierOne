@@ -4,7 +4,9 @@ Run these commands from the repository root on Linux. Building requires a Rust t
 
 ## Development CI
 
-The [CI workflow](../.github/workflows/ci.yml) runs on pull requests, pushes to `main` or `dev`, `v*` tag pushes, and manual dispatch. Linux x64 and ARM64 run natively, check the Rust workspace and docs, create TAPs in a private network namespace, and run the pinned upstream self-test against the vendored core. Android builds with NDK r28c and executes SDK tests with a pinned AOSP Bionic runtime on x86_64 and on ARM64 through QEMU. Windows exercises Wintun and TAP-Windows6, while macOS tests utun. Their dual-stack tests use a peer built from the pristine ZeroTier One 1.16.2 source archive. Windows also tests the real service and CLI, managed default routes and DNS, and MSI installation, upgrade, and removal. The iOS job links the ARM64 device SDK and executes its tests in the ARM64 iOS Simulator.
+The [CI workflow](../.github/workflows/ci.yml) runs on pull requests, pushes to `main` or `dev`, `v*` tag pushes, and manual dispatch. Linux x64 and ARM64 run natively, check the Rust workspace and docs, create TAPs in a private network namespace, and run the pinned upstream self-test against the vendored core. Android builds with NDK r28c and executes SDK tests with a pinned AOSP Bionic runtime on x86_64 and on ARM64 through QEMU. Windows exercises Wintun and TAP-Windows6 with a peer built from the pristine ZeroTier One 1.16.2 source archive. It also tests the real service and CLI, managed default routes and DNS, and MSI installation, upgrade, and removal.
+
+[Apple CI](../.github/workflows/apple.yml) runs separately on pull requests, branch pushes to `main` or `dev`, and manual dispatch. macOS checks utun with the same upstream peer and exercises the SDK, daemon, desktop, and split DNS. iOS links the ARM64 device SDK and runs the SDK tests in the ARM64 Simulator. Apple CI is optional for the main workflow and tagged releases. Enable `verify_macos_packaging` on manual dispatch to exercise local installer upgrades and C SDK linking.
 
 Linux CI distributes 13 feature configurations across three jobs. It builds the client binaries and private controller once for the interoperability jobs. Three workers in each of three shards run the full 91-case matrix from `tests/client-suite.py`. The separate protocol job covers the Vault fixture, a checksum-pinned OpenBao server, Moon, certified addresses, and bandwidth measurements. Each shard uploads `summary.tsv` with exit status and duration per case. The kernel jobs also run the isolated resolver, namespace and socket tests. A signed Moon fixture on x64 verifies that disconnecting during a measurement does not produce a confirmed result.
 
@@ -20,15 +22,18 @@ Choose a [workflow run](https://github.com/BryanHeBY/RustTierOne/actions/workflo
 
 | Target | Download from the workflow run | Included in a tagged release |
 | --- | --- | --- |
-| Linux x64 and ARM64 | `rusttier-one-linux-x64` or `rusttier-one-linux-arm64` for deb, rpm and pacman packages | GNU service and CLI tarballs, static musl daemon tarballs, GNU C SDK ZIPs |
+| Linux x64 and ARM64 | `rusttier-one-linux-x64` or `rusttier-one-linux-arm64` | Service and desktop DEB, RPM, and Pacman packages, GNU service and CLI tarballs, static musl daemon tarballs, GNU C SDK ZIPs |
 | OpenWrt x86_64, aarch64_generic and aarch64_cortex-a53 | `rusttier-one-openwrt-packages` | IPK and APK service packages |
-| Windows x64 | `rusttier-one-windows-x64-msi` for English and Chinese installers | MSVC C SDK ZIP |
-| macOS ARM64 | `rusttier-one-macos-arm64-pkg` | C SDK ZIP |
-| Android (`ARCH` = `arm64` or `x86_64`) | `rusttier-one-android-ARCH-apk`, `rusttier-one-android-ARCH-ksu-apk`, `rusttier-one-android-ARCH-kernelsu-module`, `rusttier-one-android-hosted-jni-ARCH` | ARM64 C SDK ZIP |
+| Windows x64 | `rusttier-one-windows-x64-msi` | English and Simplified Chinese MSI installers, MSVC C SDK ZIP |
+| macOS ARM64 | Build from source. Optional packaging checks run in Apple CI | Rust SDK and utun adapter source crates |
+| Android (`ARCH` = `arm64` or `x86_64`) | Development APKs, release-variant unsigned APKs, KernelSU modules, and Hosted JNI archives | Signed standard and KSU APKs and KernelSU modules for both ABIs, ARM64 C SDK ZIP |
 | Android Hosted SDK | `rusttier-one-android-sdk-arm64-v8a`, `rusttier-one-android-sdk-x86_64` | One [Kotlin SDK ZIP](android-sdk/README.md) per ABI with a local Maven repository, JNI, sources and examples |
-| iOS ARM64 | Build and simulator checks only | None |
+| iOS ARM64 | Build and simulator checks in Apple CI | Rust SDK source crates |
+| Rust SDK | `rusttier-one-rust-sdk-crates` | `rusttier`, `rusttier-sys`, `rusttier-linux`, and `rusttier-macos` as `.crate` archives |
 
-The `rusttier-release-assets` artifact contains the [verified release set](../packaging/release.py) and checksums for that run. Installers and Android development APKs are separate CI artifacts. [Speed sequence capture](speed-sequence-capture.md) requires an explicit diagnostic build. Production builds leave `speed-diagnostics` disabled.
+The `rusttier-release-assets` artifact contains the [verified candidate set](../packaging/release.py) and checksums for that run. Its Android apps are unsigned release-variant APKs. A version tag matching the workspace version must point to a commit on `main`. Once main CI checks pass on the tag, the Android signing job waits for approval in the GitHub `release` environment. The job signs all four APKs with the release key and verifies the application IDs, ABIs and certificate fingerprint. The publish job replaces the unsigned candidates with those APKs and recalculates `SHA256SUMS`. [Speed sequence capture](speed-sequence-capture.md) requires an explicit diagnostic build. Production builds leave `speed-diagnostics` disabled.
+
+The `release` environment allows version tags and requires an approving maintainer. Store `RELEASE_KEYSTORE_BASE64`, `RELEASE_KEYSTORE_PASSWORD`, and `RELEASE_KEY_PASSWORD` as environment secrets. Use `RELEASE_KEY_ALIAS` and `RELEASE_CERT_SHA256` as environment variables. Approve only the reviewed tag commit. The directory holding the decoded keystore is temporary. Keep the production signing key out of ordinary CI.
 
 ## Native formatting and static analysis
 
@@ -40,7 +45,7 @@ python3 tests/check-native.py
 
 Use `--format-only` or `--lint-only` to run one check, and `--fix-format` to apply formatting. The script prefers versioned LLVM 23 tools, then LLVM 20. Set `CLANG_FORMAT`, `CLANG_TIDY`, `CLANG`, or `CLANGXX` to use a different installation. CI also checks formatting with LLVM 20. Distribution packages keep their documented build toolchains and libc baselines.
 
-Clang-format checks the project's C/C++ sources in `crates/`, `examples/`, `packaging/` and `tests/`. In the ZeroTier snapshot it checks added or changed lines against the original import and uses the upstream style. The formatting check needs a Git clone with the vendor import commit in its history. Third-party code under `vendor/zerotier-one/ext/` retains its own formatting.
+Clang-format checks the project's C/C++ sources in `crates/`, `examples/`, `packaging/` and `tests/`. In the ZeroTier snapshot it checks added or changed lines against the original import and uses the upstream style. The formatting check needs a Git clone with the vendor import commit in its history. Third-party code under `crates/rusttier-sys/vendor/zerotier-one/ext/` retains its own formatting.
 
 Clang-tidy analyzes the C and C++ translation units compiled by the Linux `core` target, the C header used by bindgen, and the native test fixtures. Compiler errors and new diagnostics from the enabled checks fail CI. Existing vendored diagnostics are printed and matched using the filename, check, and nearby source in [the native diagnostic baseline](../tests/native-lint-baseline.json).
 
@@ -60,7 +65,7 @@ The SDK reference starts at `target/doc/rusttier/index.html`. The Linux acceptan
 
 ## Native core self-test
 
-Run the upstream self-test against the vendored core with the pinned source archive linked in [UPSTREAM.md](../vendor/zerotier-one/UPSTREAM.md). The test script verifies the archive and extracts the test and its support headers into a temporary build directory. Its TCP and UDP cases use loopback port 60002.
+Run the upstream self-test against the vendored core with the pinned source archive linked in [UPSTREAM.md](../crates/rusttier-sys/vendor/zerotier-one/UPSTREAM.md). The test script verifies the archive and extracts the test and its support headers into a temporary build directory. Its TCP and UDP cases use loopback port 60002.
 
 ```sh
 sh tests/upstream-selftest.sh /path/to/zerotier-one-1.16.2.tar.gz
@@ -78,7 +83,7 @@ Run `python3 tests/linux-interop.py` with `--upstream /path/to/zerotier-one` and
 
 ## Full Linux acceptance suite
 
-Run the full Linux client suite with the SSO-enabled ZeroTier One 1.16.2 executable, its pinned source archive, and the upstream TCP proxy. Extract the archive and run `make -C /path/to/extracted-source/tcp-proxy` to build the proxy executable. [Pinned source archive](../vendor/zerotier-one/UPSTREAM.md)
+Run the full Linux client suite with the SSO-enabled ZeroTier One 1.16.2 executable, its pinned source archive, and the upstream TCP proxy. Extract the archive and run `make -C /path/to/extracted-source/tcp-proxy` to build the proxy executable. [Pinned source archive](../crates/rusttier-sys/vendor/zerotier-one/UPSTREAM.md)
 
 ```sh
 python3 tests/client-suite.py \

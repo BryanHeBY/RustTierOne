@@ -46,8 +46,8 @@ for script in common.sh service.sh action.sh uninstall.sh; do
 done
 install -m 0644 "$source_dir/sepolicy.rule" "$stage/sepolicy.rule"
 install -m 0644 "$project/LICENSE" "$stage/LICENSE"
-install -m 0644 "$project/vendor/zerotier-one/LICENSE-MPL.txt" "$stage/LICENSE-MPL.txt"
-install -m 0644 "$project/vendor/zerotier-one/UPSTREAM.md" "$stage/UPSTREAM.md"
+install -m 0644 "$project/crates/rusttier-sys/vendor/zerotier-one/LICENSE-MPL.txt" "$stage/LICENSE-MPL.txt"
+install -m 0644 "$project/crates/rusttier-sys/vendor/zerotier-one/UPSTREAM.md" "$stage/UPSTREAM.md"
 
 cat > "$stage/META-INF/com/google/android/update-binary" <<'EOF'
 #!/sbin/sh

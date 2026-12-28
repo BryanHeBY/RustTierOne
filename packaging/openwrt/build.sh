@@ -48,8 +48,8 @@ stage_payload() {
     install -Dm0755 "$source_dir/rusttier-cli" "$stage/usr/bin/rusttier-cli"
     install -Dm0755 "$source_dir/rusttier-one.init" "$stage/etc/init.d/rusttier-one"
     install -Dm0644 "$project/LICENSE" "$stage/usr/share/doc/rusttier-one/LICENSE"
-    install -Dm0644 "$project/vendor/zerotier-one/LICENSE-MPL.txt" "$stage/usr/share/doc/rusttier-one/LICENSE-MPL.txt"
-    install -Dm0644 "$project/vendor/zerotier-one/UPSTREAM.md" "$stage/usr/share/doc/rusttier-one/UPSTREAM.md"
+    install -Dm0644 "$project/crates/rusttier-sys/vendor/zerotier-one/LICENSE-MPL.txt" "$stage/usr/share/doc/rusttier-one/LICENSE-MPL.txt"
+    install -Dm0644 "$project/crates/rusttier-sys/vendor/zerotier-one/UPSTREAM.md" "$stage/usr/share/doc/rusttier-one/UPSTREAM.md"
     mkdir -p "$stage/lib/upgrade/keep.d"
     printf '%s\n' /etc/rusttier-one/ > "$stage/lib/upgrade/keep.d/rusttier-one"
 }

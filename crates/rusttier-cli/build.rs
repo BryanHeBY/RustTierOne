@@ -3,7 +3,7 @@
 use std::fs;
 
 fn main() {
-    const VERSION_HEADER: &str = "../../vendor/zerotier-one/version.h";
+    const VERSION_HEADER: &str = "../rusttier-sys/vendor/zerotier-one/version.h";
     println!("cargo::rerun-if-changed={VERSION_HEADER}");
     let header = fs::read_to_string(VERSION_HEADER).expect("read the pinned ZeroTier version");
     let [major, minor, revision] = [

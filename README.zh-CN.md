@@ -5,7 +5,7 @@
 <p align="center">兼容 ZeroTier 的 Linux 和 Windows 客户端，以及可嵌入的 Rust SDK。</p>
 <p align="center"><a href="README.md">English</a></p>
 
-RustTierOne 使用基于 Tokio 的 Rust 宿主和固定版本的 [ZeroTier One 1.16.2 协议核心](vendor/zerotier-one/UPSTREAM.md)。可以直接运行守护进程，由它管理虚拟网卡，也可以把节点嵌入应用，由应用提供传输、状态存储和收发包接口。
+RustTierOne 使用基于 Tokio 的 Rust 宿主和固定版本的 [ZeroTier One 1.16.2 协议核心](crates/rusttier-sys/vendor/zerotier-one/UPSTREAM.md)。可以直接运行守护进程，由它管理虚拟网卡，也可以把节点嵌入应用，由应用提供传输、状态存储和收发包接口。
 
 | 命令 | 用途 |
 | --- | --- |
@@ -57,4 +57,4 @@ sudo ./target/release/rusttier-cli -D "$RUSTTIER_STATE_DIR" listnetworks
 
 ## 许可证
 
-RustTier 原创代码采用 [Apache-2.0](LICENSE)。[随仓库分发的 ZeroTier One 核心](vendor/zerotier-one/UPSTREAM.md)沿用 [MPL-2.0](vendor/zerotier-one/LICENSE-MPL.txt)，第三方文件保留原有许可和声明。RustTierOne 是独立项目。
+RustTier 原创代码采用 [Apache-2.0](LICENSE)。[随仓库分发的 ZeroTier One 核心](crates/rusttier-sys/vendor/zerotier-one/UPSTREAM.md)沿用 [MPL-2.0](crates/rusttier-sys/vendor/zerotier-one/LICENSE-MPL.txt)，第三方文件保留原有许可和声明。RustTierOne 是独立项目。

@@ -1,6 +1,6 @@
 # Porting a ZeroTier host to RustTier
 
-RustTier embeds the ZeroTier One 1.16.2 protocol core. Its [vendored snapshot](../vendor/zerotier-one/UPSTREAM.md) starts at upstream commit [`fc5c3ec`](https://github.com/zerotier/ZeroTierOne/tree/fc5c3ec22090b5b2a0f274e863651fe9ca489bf4) and includes RustTier changes. Sharing a protocol engine does not make the host APIs or binaries interchangeable.
+RustTier embeds the ZeroTier One 1.16.2 protocol core. Its [vendored snapshot](../crates/rusttier-sys/vendor/zerotier-one/UPSTREAM.md) starts at upstream commit [`fc5c3ec`](https://github.com/zerotier/ZeroTierOne/tree/fc5c3ec22090b5b2a0f274e863651fe9ca489bf4) and includes RustTier changes. Sharing a protocol engine does not make the host APIs or binaries interchangeable.
 
 ## ZeroTier One core API
 

@@ -18,7 +18,7 @@ trap 'rm -rf -- "$work"' EXIT
 tar -xzf "$1" -C "$work"
 upstream="$work/ZeroTierOne-$commit"
 vendored="$work/vendored"
-cp -R "$root/vendor/zerotier-one" "$vendored"
+cp -R "$root/crates/rusttier-sys/vendor/zerotier-one" "$vendored"
 cp "$upstream/selftest.cpp" "$vendored/"
 cp "$upstream/osdep/PortMapper.hpp" "$upstream/osdep/Thread.hpp" "$vendored/osdep/"
 

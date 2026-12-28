@@ -1,0 +1,177 @@
+name: Apple CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      verify_macos_packaging:
+        description: Run local macOS installer and C SDK checks
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+
+# Apple runner availability must not gate the main CI or GitHub Releases.
+jobs:
+  macos:
+    name: macOS ARM64
+    runs-on: macos-15
+    timeout-minutes: 35
+    env: &macos-deployment
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - &macos-checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - &macos-toolchain
+        name: Set up Apple Silicon Rust and Xcode
+        run: |
+          test "$(uname -m)" = arm64
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          xcodebuild -version
+          llvm="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"
+          test -f "$llvm/libclang.dylib"
+          echo "LIBCLANG_PATH=$llvm" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: macos-arm64
+          cache-on-failure: true
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Run SDK and real UDP tests
+        run: cargo test --locked -p rusttier-sys -p rusttier --lib --tests --all-features -- --include-ignored --test-threads=1
+      - name: Lint the SDK
+        run: cargo clippy --locked -p rusttier-sys -p rusttier -p rusttier-ffi --lib --tests --all-features -- -D warnings
+      - name: Lint and build the utun client
+        run: |
+          cargo test --locked -p rusttier-macos --lib
+          cargo clippy --locked -p rusttier-macos --all-targets -- -D warnings
+          cargo build --locked -p rusttier-macos --example utun-client
+      - name: Run native self-tests and build the pristine ZeroTier peer
+        run: |
+          revision=fc5c3ec22090b5b2a0f274e863651fe9ca489bf4
+          archive="$RUNNER_TEMP/zerotier-one.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://codeload.github.com/zerotier/ZeroTierOne/tar.gz/$revision" -o "$archive"
+          native=$(cargo build --locked -p rusttier-macos --example utun-client --message-format=json | jq -r \
+            'select(.reason == "build-script-executed" and (.package_id | contains("/rusttier-sys#"))) | .out_dir')
+          if [[ ! -f "$native/libzerotiercore.a" ]]; then
+            echo "could not locate the vendored core archive in '$native'" >&2
+            exit 1
+          fi
+          peer="$RUNNER_TEMP/rusttier-stock-peer"
+          bash tests/macos-native-tests.sh "$archive" "$native/libzerotiercore.a" "$peer"
+          echo "RUSTTIER_TEST_ZT_PEER=$peer" >> "$GITHUB_ENV"
+      - name: Exchange dual-stack packets over a real utun interface
+        run: |
+          test_binary=$(cargo test --locked -p rusttier-macos --test utun --no-run --message-format=json | jq -r \
+            'select(.reason == "compiler-artifact" and .target.name == "utun" and .executable != null) | .executable')
+          test -x "$test_binary"
+          sudo -n env "RUSTTIER_TEST_ZT_PEER=$RUSTTIER_TEST_ZT_PEER" "$test_binary" --ignored --nocapture --test-threads=1
+      - name: Check the daemon and CLI
+        run: |
+          cargo test --locked -p rusttier-daemon -p rusttier-cli -p rusttier-management-client -p rusttier-desktop-ui --all-features
+          cargo clippy --locked -p rusttier-daemon -p rusttier-cli -p rusttier-management-client -p rusttier-desktop-ui --all-targets --all-features -- -D warnings
+      - name: Verify macOS split DNS registration and withdrawal
+        run: |
+          daemon_tests=$(cargo test --locked -p rusttier-daemon --lib --no-run --message-format=json | jq -r \
+            'select(.reason == "compiler-artifact" and .target.name == "rusttier_daemon" and .executable != null) | .executable')
+          test -x "$daemon_tests"
+          sudo -n "$daemon_tests" --ignored --nocapture session_owned_split_dns_updates_and_withdraws
+
+  macos-packages:
+    name: macOS ARM64 local packaging checks
+    if: github.event_name == 'workflow_dispatch' && inputs.verify_macos_packaging
+    runs-on: macos-15
+    # GPUI and the installer tests can take longer on a cold runner.
+    timeout-minutes: 45
+    env: *macos-deployment
+    steps:
+      - *macos-checkout
+      - *macos-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: macos-packages-arm64
+          cache-on-failure: true
+      - name: Test local package installation and upgrades
+        run: |
+          cargo build --locked --release -p rusttier-daemon -p rusttier-cli -p rusttier-idtool -p rusttier-desktop-ui
+          sh tests/macos-package.sh target/release
+      - name: Build and link the macOS C SDK
+        run: |
+          cargo build --locked --release -p rusttier-ffi
+          python3 packaging/sdk/stage.py macos target/release target/c-sdk
+          python3 packaging/release.py sdk macos-arm64 target/c-sdk target/sdk-zip
+          python3 packaging/release.py unpack-sdk macos-arm64 target/sdk-zip target/extracted-sdk
+          sh tests/c-abi.sh target/extracted-sdk
+
+  ios:
+    name: iOS ARM64 and Simulator
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up the iOS SDKs and Rust targets
+        run: |
+          test "$(uname -m)" = arm64
+          rustup toolchain install stable --profile minimal --component clippy \
+            --target aarch64-apple-ios --target aarch64-apple-ios-sim
+          rustup default stable
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk iphonesimulator --show-sdk-version
+          llvm="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"
+          test -f "$llvm/libclang.dylib"
+          echo "LIBCLANG_PATH=$llvm" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ios-arm64
+          cache-on-failure: true
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Compile and lint the iOS SDK while booting the Simulator
+        id: ios-build
+        run: |
+          devices=$(xcrun simctl list devices available -j)
+          device=$(jq -r '[.devices | to_entries[] | select(.key | contains(".iOS-")) | .value[] | select(.isAvailable and (.name | startswith("iPhone")))][0].udid // empty' <<< "$devices")
+          test -n "$device"
+          boot_log="$RUNNER_TEMP/rusttier-ios-boot.log"
+          (xcrun simctl boot "$device" && xcrun simctl bootstatus "$device" -b) > "$boot_log" 2>&1 &
+          boot_pid=$!
+          trap 'kill "$boot_pid" 2>/dev/null || true' EXIT
+
+          cargo test --locked -p rusttier --lib --tests --all-features --target aarch64-apple-ios --no-run
+          cargo test --locked -p rusttier-sys -p rusttier --lib --tests --all-features --target aarch64-apple-ios-sim --no-run
+          cargo clippy --locked -p rusttier-sys -p rusttier --lib --tests --all-features --target aarch64-apple-ios-sim -- -D warnings
+
+          if ! wait "$boot_pid"; then
+            trap - EXIT
+            cat "$boot_log" >&2
+            exit 1
+          fi
+          trap - EXIT
+          cat "$boot_log"
+          # Keep the runner's device ID out of the Rust cache's environment hash.
+          echo "device=$device" >> "$GITHUB_OUTPUT"
+      - name: Run SDK tests inside the Simulator
+        timeout-minutes: 8
+        env:
+          CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUNNER: xcrun simctl spawn ${{ steps.ios-build.outputs.device }}
+        run: cargo test --locked -p rusttier-sys -p rusttier --lib --tests --all-features --target aarch64-apple-ios-sim -- --include-ignored --nocapture --test-threads=1

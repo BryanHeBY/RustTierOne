@@ -18,7 +18,7 @@ fi
 repo_root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 build_dir=$(mktemp -d)
 trap 'rm -rf -- "$build_dir"' EXIT
-cp -R "$repo_root/vendor/zerotier-one/." "$build_dir"
+cp -R "$repo_root/crates/rusttier-sys/vendor/zerotier-one/." "$build_dir"
 
 # The default self-test includes these support headers but does not use the
 # daemon objects that the upstream make target normally links.

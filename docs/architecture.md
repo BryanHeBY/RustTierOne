@@ -1,6 +1,6 @@
 # Architecture
 
-RustTierOne builds around the C API of the [vendored ZeroTier One 1.16.2 core](../vendor/zerotier-one/UPSTREAM.md). The same node runs inside the Linux daemon or an application that embeds the SDK.
+RustTierOne builds around the C API of the [vendored ZeroTier One 1.16.2 core](../crates/rusttier-sys/vendor/zerotier-one/UPSTREAM.md). The same node runs inside the Linux daemon or an application that embeds the SDK.
 
 ## Data plane
 
@@ -49,4 +49,4 @@ The repository builds the core with `ZT_NONFREE=0` and `ZT_CONTROLLER=0`. The [c
 | [`rusttier-cli`](../crates/rusttier-cli) | Commands and output for the local management API. Builds `rusttier-cli`. |
 | [`rusttier-idtool`](../crates/rusttier-idtool) | Identity and signed world tooling. Builds `rusttier-idtool`. |
 
-For an application-owned transport or TUN, start with the [embedding guide](embedding.md). For native patch details and source provenance, see the [upstream snapshot notes](../vendor/zerotier-one/UPSTREAM.md).
+For an application-owned transport or TUN, start with the [embedding guide](embedding.md). For native patch details and source provenance, see the [upstream snapshot notes](../crates/rusttier-sys/vendor/zerotier-one/UPSTREAM.md).

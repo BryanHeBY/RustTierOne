@@ -5,7 +5,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-publish = false
+publish = ["crates-io"]
+readme = "README.md"
+include = ["src/**", "LICENSE", "README.md"]
 
 [dependencies]
 getifaddrs = "0.6"

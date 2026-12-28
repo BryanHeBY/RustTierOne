@@ -25,8 +25,8 @@ def main():
     artifacts = {
         ROOT / "crates/rusttier-ffi/include/RustTierOne.h": "include/RustTierOne.h",
         ROOT / "LICENSE": "LICENSE",
-        ROOT / "vendor/zerotier-one/LICENSE-MPL.txt": "LICENSE-MPL.txt",
-        ROOT / "vendor/zerotier-one/UPSTREAM.md": "UPSTREAM.md",
+        ROOT / "crates/rusttier-sys/vendor/zerotier-one/LICENSE-MPL.txt": "LICENSE-MPL.txt",
+        ROOT / "crates/rusttier-sys/vendor/zerotier-one/UPSTREAM.md": "UPSTREAM.md",
         args.binaries / library: f"lib/{library}",
     }
     if args.platform == "windows":

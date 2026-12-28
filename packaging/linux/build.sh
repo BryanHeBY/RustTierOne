@@ -51,7 +51,7 @@ for component in $components; do
         one)
             install -Dm644 "$here/rusttier-one.service" "$destination/usr/lib/systemd/system/rusttier-one.service"
             install -Dm644 "$here/rusttier-one.conf" "$destination/usr/lib/sysusers.d/rusttier-one.conf"
-            install -m644 "$here/../../vendor/zerotier-one/LICENSE-MPL.txt" "$destination/usr/share/licenses/rusttier-one/"
+            install -m644 "$here/../../crates/rusttier-sys/vendor/zerotier-one/LICENSE-MPL.txt" "$destination/usr/share/licenses/rusttier-one/"
             ;;
         desktop)
             install -Dm644 "$here/org.rusttier.desktop.desktop" "$destination/usr/share/applications/org.rusttier.desktop.desktop"

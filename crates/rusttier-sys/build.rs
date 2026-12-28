@@ -69,7 +69,7 @@ fn main() {
     let android = (target_os == "android").then(|| AndroidNdk::new(&host, &target));
 
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("manifest directory"));
-    let source = manifest.join("../../vendor/zerotier-one");
+    let source = manifest.join("vendor/zerotier-one");
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
     let build = out.join("zerotier-one");
     println!("cargo::rerun-if-changed={}", source.display());

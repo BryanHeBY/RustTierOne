@@ -514,172 +514,6 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
-  macos:
-    name: macOS ARM64
-    runs-on: macos-15
-    timeout-minutes: 35
-    env: &macos-deployment
-      MACOSX_DEPLOYMENT_TARGET: "13.0"
-    steps:
-      - &macos-checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - &macos-toolchain
-        name: Set up Apple Silicon Rust and Xcode
-        run: |
-          test "$(uname -m)" = arm64
-          rustup toolchain install stable --profile minimal --component clippy
-          rustup default stable
-          xcodebuild -version
-          llvm="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"
-          test -f "$llvm/libclang.dylib"
-          echo "LIBCLANG_PATH=$llvm" >> "$GITHUB_ENV"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: macos-arm64
-          cache-on-failure: true
-          save-if: ${{ github.event_name == 'push' }}
-      - name: Run SDK and real UDP tests
-        run: cargo test --locked -p rusttier-sys -p rusttier --lib --tests --all-features -- --include-ignored --test-threads=1
-      - name: Lint the SDK
-        run: cargo clippy --locked -p rusttier-sys -p rusttier -p rusttier-ffi --lib --tests --all-features -- -D warnings
-      - name: Lint and build the utun client
-        run: |
-          cargo test --locked -p rusttier-macos --lib
-          cargo clippy --locked -p rusttier-macos --all-targets -- -D warnings
-          cargo build --locked -p rusttier-macos --example utun-client
-      - name: Run native self-tests and build the pristine ZeroTier peer
-        run: |
-          revision=fc5c3ec22090b5b2a0f274e863651fe9ca489bf4
-          archive="$RUNNER_TEMP/zerotier-one.tar.gz"
-          curl --fail --silent --show-error --location --retry 3 \
-            "https://codeload.github.com/zerotier/ZeroTierOne/tar.gz/$revision" -o "$archive"
-          native=$(cargo build --locked -p rusttier-macos --example utun-client --message-format=json | jq -r \
-            'select(.reason == "build-script-executed" and (.package_id | contains("/rusttier-sys#"))) | .out_dir')
-          if [[ ! -f "$native/libzerotiercore.a" ]]; then
-            echo "could not locate the vendored core archive in '$native'" >&2
-            exit 1
-          fi
-          peer="$RUNNER_TEMP/rusttier-stock-peer"
-          bash tests/macos-native-tests.sh "$archive" "$native/libzerotiercore.a" "$peer"
-          echo "RUSTTIER_TEST_ZT_PEER=$peer" >> "$GITHUB_ENV"
-      - name: Exchange dual-stack packets over a real utun interface
-        run: |
-          test_binary=$(cargo test --locked -p rusttier-macos --test utun --no-run --message-format=json | jq -r \
-            'select(.reason == "compiler-artifact" and .target.name == "utun" and .executable != null) | .executable')
-          test -x "$test_binary"
-          sudo -n env "RUSTTIER_TEST_ZT_PEER=$RUSTTIER_TEST_ZT_PEER" "$test_binary" --ignored --nocapture --test-threads=1
-      - name: Check the daemon and CLI
-        run: |
-          cargo test --locked -p rusttier-daemon -p rusttier-cli -p rusttier-management-client -p rusttier-desktop-ui --all-features
-          cargo clippy --locked -p rusttier-daemon -p rusttier-cli -p rusttier-management-client -p rusttier-desktop-ui --all-targets --all-features -- -D warnings
-      - name: Verify macOS split DNS registration and withdrawal
-        run: |
-          daemon_tests=$(cargo test --locked -p rusttier-daemon --lib --no-run --message-format=json | jq -r \
-            'select(.reason == "compiler-artifact" and .target.name == "rusttier_daemon" and .executable != null) | .executable')
-          test -x "$daemon_tests"
-          sudo -n "$daemon_tests" --ignored --nocapture session_owned_split_dns_updates_and_withdraws
-
-  macos-packages:
-    name: macOS ARM64 packages
-    runs-on: macos-15
-    # The release dependency tree, including GPUI, can take longer on a cold runner.
-    timeout-minutes: 45
-    env: *macos-deployment
-    steps:
-      - *macos-checkout
-      - *macos-toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: macos-packages-arm64
-          cache-on-failure: true
-          save-if: ${{ github.event_name == 'push' }}
-      - name: Build and verify the development package
-        run: |
-          cargo build --locked --release -p rusttier-daemon -p rusttier-cli -p rusttier-idtool -p rusttier-desktop-ui
-          sh tests/macos-package.sh target/release
-          version=$(sed -n 's/^version = "\([0-9.]*\)"$/\1/p' Cargo.toml)
-          sh packaging/macos/build.sh target/release "$version" \
-            "target/macos-package/RustTierOne-$version-arm64.pkg"
-      - name: Upload macOS ARM64 development package
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: rusttier-one-macos-arm64-pkg
-          path: target/macos-package/*.pkg
-          if-no-files-found: error
-      - name: Build and link the macOS C SDK
-        run: |
-          cargo build --locked --release -p rusttier-ffi
-          python3 packaging/sdk/stage.py macos target/release target/c-sdk
-          python3 packaging/release.py sdk macos-arm64 target/c-sdk target/sdk-zip
-          python3 packaging/release.py unpack-sdk macos-arm64 target/sdk-zip target/extracted-sdk
-          sh tests/c-abi.sh target/extracted-sdk
-      - name: Upload the macOS C SDK
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: rusttier-one-macos-arm64-c-sdk
-          path: target/sdk-zip/*.zip
-          compression-level: 0
-          if-no-files-found: error
-
-  ios:
-    name: iOS ARM64 and Simulator
-    runs-on: macos-15
-    timeout-minutes: 25
-    env:
-      IPHONEOS_DEPLOYMENT_TARGET: "15.0"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Set up the iOS SDKs and Rust targets
-        run: |
-          test "$(uname -m)" = arm64
-          rustup toolchain install stable --profile minimal --component clippy \
-            --target aarch64-apple-ios --target aarch64-apple-ios-sim
-          rustup default stable
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
-          xcrun --sdk iphonesimulator --show-sdk-version
-          llvm="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"
-          test -f "$llvm/libclang.dylib"
-          echo "LIBCLANG_PATH=$llvm" >> "$GITHUB_ENV"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: ios-arm64
-          cache-on-failure: true
-          save-if: ${{ github.event_name == 'push' }}
-      - name: Compile and lint the iOS SDK while booting the Simulator
-        id: ios-build
-        run: |
-          devices=$(xcrun simctl list devices available -j)
-          device=$(jq -r '[.devices | to_entries[] | select(.key | contains(".iOS-")) | .value[] | select(.isAvailable and (.name | startswith("iPhone")))][0].udid // empty' <<< "$devices")
-          test -n "$device"
-          boot_log="$RUNNER_TEMP/rusttier-ios-boot.log"
-          (xcrun simctl boot "$device" && xcrun simctl bootstatus "$device" -b) > "$boot_log" 2>&1 &
-          boot_pid=$!
-          trap 'kill "$boot_pid" 2>/dev/null || true' EXIT
-
-          cargo test --locked -p rusttier --lib --tests --all-features --target aarch64-apple-ios --no-run
-          cargo test --locked -p rusttier-sys -p rusttier --lib --tests --all-features --target aarch64-apple-ios-sim --no-run
-          cargo clippy --locked -p rusttier-sys -p rusttier --lib --tests --all-features --target aarch64-apple-ios-sim -- -D warnings
-
-          if ! wait "$boot_pid"; then
-            trap - EXIT
-            cat "$boot_log" >&2
-            exit 1
-          fi
-          trap - EXIT
-          cat "$boot_log"
-          # Keep the runner's device ID out of the Rust cache's environment hash.
-          echo "device=$device" >> "$GITHUB_OUTPUT"
-      - name: Run SDK tests inside the Simulator
-        timeout-minutes: 8
-        env:
-          CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUNNER: xcrun simctl spawn ${{ steps.ios-build.outputs.device }}
-        run: cargo test --locked -p rusttier-sys -p rusttier --lib --tests --all-features --target aarch64-apple-ios-sim -- --include-ignored --nocapture --test-threads=1
-
   android:
     name: Android ${{ matrix.arch }}
     runs-on: ubuntu-24.04
@@ -837,7 +671,7 @@ jobs:
           sh apps/android/build-native.sh "$APP_ABI"
           python3 tests/android-elf.py --abi "$APP_ABI" "apps/android/app/build/rusttier/jniLibs/$APP_ABI/libRustTierOneJNI.so"
           python3 tests/android-jni-symbols.py --mode standalone "apps/android/app/build/rusttier/jniLibs/$APP_ABI/libRustTierOneJNI.so"
-          gradle_args=(-p apps/android --no-daemon --parallel "-PrusttierAbi=$APP_ABI" :perapp:testDebugUnitTest :sdk:testDebugUnitTest :ui:testDebugUnitTest :sdk-ui:testDebugUnitTest :app:assembleStandardDebug :app:assembleKsuDebug :app:testStandardDebugUnitTest :app:testKsuDebugUnitTest)
+          gradle_args=(-p apps/android --no-daemon --parallel "-PrusttierAbi=$APP_ABI" :perapp:testDebugUnitTest :sdk:testDebugUnitTest :ui:testDebugUnitTest :sdk-ui:testDebugUnitTest :app:assembleStandardDebug :app:assembleKsuDebug :app:assembleStandardRelease :app:assembleKsuRelease :app:testStandardDebugUnitTest :app:testKsuDebugUnitTest)
           if [[ "$APP_ABI" == x86_64 ]]; then
             gradle_args+=(:port-control-test:test :sdk:assembleDebugAndroidTest
                           :app:assembleStandardDebugAndroidTest :app:assembleKsuDebugAndroidTest)
@@ -874,6 +708,13 @@ jobs:
           mkdir -p target/android-apk
           cp "$std_apk" target/android-apk/rusttier-one-android-${{ matrix.arch }}.apk
           cp "$ksu_apk" target/android-apk/rusttier-one-android-${{ matrix.arch }}-ksu.apk
+          version=$(sed -n 's/^version = "\([0-9.]*\)"$/\1/p' Cargo.toml)
+          std_release=apps/android/app/build/outputs/apk/standard/release/app-standard-release-unsigned.apk
+          ksu_release=apps/android/app/build/outputs/apk/ksu/release/app-ksu-release-unsigned.apk
+          bash tests/android-release-apks.sh "$APP_ABI" "$version" "$std_release" "$ksu_release"
+          mkdir -p target/android-unsigned
+          cp "$std_release" "target/android-unsigned/rusttier-one-v$version-android-${{ matrix.arch }}-release-unsigned.apk"
+          cp "$ksu_release" "target/android-unsigned/rusttier-one-v$version-android-${{ matrix.arch }}-ksu-release-unsigned.apk"
       - name: Verify SDK forwarding, APK replacement, VPN lifecycle and KSU UI on the emulator
         if: matrix.arch == 'x86_64'
         run: bash tests/android-app.sh
@@ -888,6 +729,13 @@ jobs:
         with:
           name: rusttier-one-android-${{ matrix.arch }}-ksu-apk
           path: target/android-apk/rusttier-one-android-${{ matrix.arch }}-ksu.apk
+          if-no-files-found: error
+      - name: Upload unsigned Android release APKs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rusttier-one-android-${{ matrix.arch }}-release-unsigned
+          path: target/android-unsigned/*.apk
+          compression-level: 0
           if-no-files-found: error
 
   android-sdk:
@@ -1163,9 +1011,37 @@ jobs:
             target/windows-package/RustTierOne-${{ env.RUSTTIER_WINDOWS_MSI_VERSION }}-x64-zh-CN.msi
           if-no-files-found: error
 
+  rust-sdk:
+    name: Rust SDK crates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the Rust and native SDK toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang libclang-dev
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: rust-sdk-crates
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Package and build the Rust SDK from its Cargo archives
+        run: cargo package --locked -p rusttier-sys -p rusttier-linux -p rusttier -p rusttier-macos
+      - name: Upload Rust SDK crates
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rusttier-one-rust-sdk-crates
+          path: target/package/*.crate
+          compression-level: 0
+          if-no-files-found: error
+
   release-assets:
     name: Verify release assets
-    needs: [linux-packages, linux-musl, openwrt-packages, macos-packages, android, android-app, android-sdk, windows-installer]
+    needs: [linux-packages, linux-musl, openwrt-packages, android, android-app, android-sdk, windows-installer, rust-sdk]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -1173,6 +1049,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -1187,13 +1064,32 @@ jobs:
         with:
           name: rusttier-one-openwrt-packages
           path: incoming/openwrt
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rusttier-one-rust-sdk-crates
+          path: incoming/rust-sdk
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: 'rusttier-one-linux-{x64,arm64}'
+          path: incoming/linux-packages
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rusttier-one-windows-x64-msi
+          path: incoming/windows-msi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: 'rusttier-one-android-*-{kernelsu-module,release-unsigned}'
+          path: incoming/android-installers
       - name: Check the archive set and write checksums
         id: collect
         run: |
           args=()
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then args+=(--tag "$GITHUB_REF_NAME"); fi
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+            args+=(--tag "$GITHUB_REF_NAME")
+          fi
           python3 -B -m unittest discover -s packaging -p test_release.py
-          python3 packaging/release.py collect incoming dist --source-commit "$GITHUB_SHA" "${args[@]}"
+          python3 packaging/release.py collect incoming dist --source-commit "$GITHUB_SHA" --unsigned-android "${args[@]}"
           (cd dist && sha256sum --check SHA256SUMS)
           echo "source=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Upload the verified release bundle
@@ -1204,19 +1100,77 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
+  sign-android-release:
+    name: Sign Android Release APKs
+    needs: [native, linux, linux-features, linux-interop, windows, release-assets]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release-assets.outputs.source }}
+          sparse-checkout: |
+            packaging
+            tests
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rusttier-release-assets
+          path: candidate
+      - name: Verify inputs and install Android Build Tools
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          (cd candidate && sha256sum --strict --check SHA256SUMS)
+          "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "build-tools;35.0.0" < <(yes)
+      - name: Sign and verify both Android flavors on both ABIs
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ vars.RELEASE_KEY_ALIAS }}
+          RELEASE_CERT_SHA256: ${{ vars.RELEASE_CERT_SHA256 }}
+        run: |
+          bash packaging/android-sign-release.sh "${GITHUB_REF_NAME#v}" candidate signed
+          (cd signed && sha256sum -- *.apk > SHA256SUMS)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rusttier-one-android-signed-release
+          path: signed/
+          compression-level: 0
+          if-no-files-found: error
+
   publish-release:
     name: Publish GitHub Release
-    needs: [native, linux, linux-features, linux-interop, macos, ios, windows, release-assets]
+    needs: [release-assets, sign-android-release]
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release-assets.outputs.source }}
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: rusttier-release-assets
-          path: dist
+          path: candidate
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rusttier-one-android-signed-release
+          path: signed
+      - name: Assemble the release bundle with the signed APKs
+        env:
+          SOURCE_COMMIT: ${{ needs.release-assets.outputs.source }}
+        run: |
+          (cd candidate && sha256sum --strict --check SHA256SUMS)
+          (cd signed && sha256sum --strict --check SHA256SUMS)
+          rm -- candidate/SHA256SUMS candidate/*-release-unsigned.apk
+          install -m 0644 signed/*.apk candidate/
+          python3 packaging/release.py collect candidate dist --source-commit "$SOURCE_COMMIT" --tag "$GITHUB_REF_NAME"
       - name: Publish archives for the verified tag
         env:
           GH_TOKEN: ${{ github.token }}

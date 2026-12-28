@@ -5,7 +5,7 @@
 <p align="center">A ZeroTier-compatible client with an embeddable Rust SDK.</p>
 <p align="center"><a href="README.zh-CN.md">简体中文</a></p>
 
-RustTierOne combines a Tokio-based Rust host with the protocol core from [ZeroTier One 1.16.2](vendor/zerotier-one/UPSTREAM.md). Run it as a standalone client, or embed it and supply your own transport, state storage, and packet I/O.
+RustTierOne combines a Tokio-based Rust host with the protocol core from [ZeroTier One 1.16.2](crates/rusttier-sys/vendor/zerotier-one/UPSTREAM.md). Run it as a standalone client, or embed it and supply your own transport, state storage, and packet I/O.
 
 | Command | Purpose |
 | --- | --- |
@@ -70,4 +70,4 @@ For a private network, authorize the node address printed by `info` in the netwo
 
 ## License
 
-Original RustTier code is [Apache-2.0](LICENSE). The [vendored ZeroTier One core](vendor/zerotier-one/UPSTREAM.md) retains its [MPL-2.0 license](vendor/zerotier-one/LICENSE-MPL.txt). Vendored third-party files retain their original terms and notices. RustTierOne is an independent project.
+Original RustTier code is [Apache-2.0](LICENSE). The [vendored ZeroTier One core](crates/rusttier-sys/vendor/zerotier-one/UPSTREAM.md) retains its [MPL-2.0 license](crates/rusttier-sys/vendor/zerotier-one/LICENSE-MPL.txt). Vendored third-party files retain their original terms and notices. RustTierOne is an independent project.

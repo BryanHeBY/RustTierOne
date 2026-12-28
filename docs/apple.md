@@ -35,4 +35,4 @@ cargo build --locked -p rusttier --lib --target aarch64-apple-ios-sim
 
 The iOS host owns networking policy and the packet tunnel. A Network Extension host supplies an underlay transport and a state location it can access, and connects `IpPort` to its `NEPacketTunnelFlow`. Network Extension lifecycle, signing and VPN configuration belong to the embedding application. [Apple packet tunnel provider](https://developer.apple.com/documentation/networkextension/nepackettunnelprovider)
 
-CI links an executable for the device target and runs the SDK suites through `xcrun simctl` on an Apple Silicon runner. The device build and Simulator cover the Rust and native SDK; testing an installed VPN extension requires a signed host on a physical iOS device. [Development CI](testing.md#development-ci)
+Apple CI links an executable for the device target and runs the SDK suites through `xcrun simctl` on an Apple Silicon runner. The device build and Simulator cover the Rust and native SDK. Testing an installed VPN extension requires a signed host on a physical iOS device. [Development CI](testing.md#development-ci)

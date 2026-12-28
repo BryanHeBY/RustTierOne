@@ -5,14 +5,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-publish = false
+publish = ["crates-io"]
+readme = "README.md"
+include = ["src/**", "examples/**", "LICENSE", "README.md"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
 getifaddrs = "0.6"
 ipnet = "2"
 libc = "0.2"
 route_manager = "0.2.16"
-rusttier = { path = "../rusttier", default-features = false }
+rusttier = { path = "../rusttier", version = "0.1.0", default-features = false }
 tokio = { version = "1", features = ["macros", "net", "rt", "signal", "sync", "time"] }
 tun-rs = { version = "2.8", features = ["async_tokio"] }
 

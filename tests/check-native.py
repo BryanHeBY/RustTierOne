@@ -4,6 +4,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from functools import cache
+import io
 import json
 import os
 from pathlib import Path
@@ -12,10 +13,12 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import tarfile
 
 
 ROOT = Path(__file__).resolve().parent.parent
-VENDOR = Path("vendor/zerotier-one")
+VENDOR = Path("crates/rusttier-sys/vendor/zerotier-one")
+VENDOR_IMPORT_PATH = Path("vendor/zerotier-one")
 VENDOR_IMPORT = "dde240902d663d0dc1d240604875e621683c85e2"
 CXX = {".cc", ".cpp", ".cxx"}
 SOURCES = {".c", *CXX}
@@ -39,9 +42,21 @@ def tracked_paths(*args):
     return [Path(os.fsdecode(path)) for path in git(*args).split(b"\0") if path]
 
 
-def vendor_ranges(path):
-    diff = git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "-U0", VENDOR_IMPORT, "--", path)
-    for first, count in ADDED_RANGE.findall(diff.decode("utf-8", errors="replace")):
+def vendor_ranges(path, baseline):
+    source = ROOT / path
+    original = baseline / path.relative_to(VENDOR)
+    if original.is_file():
+        if original.read_bytes() == source.read_bytes():
+            return
+    else:
+        original = Path(os.devnull)
+    result = subprocess.run(
+        ["git", "diff", "--no-index", "--no-ext-diff", "--no-textconv", "-U0", "--", original, source],
+        cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    if result.returncode not in (0, 1):
+        result.check_returncode()
+    for first, count in ADDED_RANGE.findall(result.stdout):
         start = int(first)
         length = int(count or 1)
         if length:
@@ -56,20 +71,25 @@ def check_format(fix):
     )
     success = True
     for path in sorted(set(owned)):
-        if path.suffix in NATIVE and (ROOT / path).is_file():
+        if path.suffix in NATIVE and not path.is_relative_to(VENDOR) and (ROOT / path).is_file():
             result = subprocess.run([formatter, *flags, path], cwd=ROOT)
             success &= result.returncode == 0
 
     # The pinned import is a baseline for RustTier's changes to vendored code.
     # Deletions and untouched upstream lines do not need to be reformatted.
-    changed = tracked_paths(
-        "diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", "--diff-filter=AM", VENDOR_IMPORT, "--",
+    snapshot = tracked_paths(
+        "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--",
         VENDOR, f":(exclude){VENDOR}/ext/**",
     )
-    for path in changed:
-        if path.suffix in NATIVE and (ranges := list(vendor_ranges(path))):
-            result = subprocess.run([formatter, *flags, *ranges, path], cwd=ROOT)
-            success &= result.returncode == 0
+    with tempfile.TemporaryDirectory(prefix="rusttier-vendor-import-") as directory:
+        archive = git("archive", "--format=tar", VENDOR_IMPORT, "--", VENDOR_IMPORT_PATH)
+        with tarfile.open(fileobj=io.BytesIO(archive)) as contents:
+            contents.extractall(directory, filter="data")
+        baseline = Path(directory) / VENDOR_IMPORT_PATH
+        for path in sorted(set(snapshot)):
+            if path.suffix in NATIVE and (ROOT / path).is_file() and (ranges := list(vendor_ranges(path, baseline))):
+                result = subprocess.run([formatter, *flags, *ranges, path], cwd=ROOT)
+                success &= result.returncode == 0
     return success
 
 

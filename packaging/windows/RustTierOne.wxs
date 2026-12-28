@@ -91,7 +91,7 @@
         </Component>
         <Component Id="Licenses" Guid="{E8D95974-5D3B-40AB-9FF6-5F677A97505E}">
           <File Name="LICENSE-RustTierOne.txt" Source="$(var.Repository)\LICENSE" KeyPath="yes" />
-          <File Name="LICENSE-ZeroTier-MPL-2.0.txt" Source="$(var.Repository)\vendor\zerotier-one\LICENSE-MPL.txt" />
+          <File Name="LICENSE-ZeroTier-MPL-2.0.txt" Source="$(var.Repository)\crates\rusttier-sys\vendor\zerotier-one\LICENSE-MPL.txt" />
           <File Name="LICENSE-Wintun.txt" Source="$(var.WintunLicense)" />
           <File Name="Source-and-licenses.txt" Source="$(var.Repository)\packaging\windows\Source-and-licenses.txt" />
         </Component>

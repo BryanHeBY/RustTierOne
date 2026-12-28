@@ -5,7 +5,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-publish = false
+publish = ["crates-io"]
+readme = "README.md"
+include = ["src/**", "examples/**", "LICENSE", "README.md"]
 
 [features]
 default = ["moon-endpoints", "peer-display-names", "peer-speed-test"]
@@ -21,7 +23,7 @@ trace = ["rusttier-sys/trace"]
 getrandom = { version = "0.4", optional = true }
 ipnet = "2"
 libc = "0.2"
-rusttier-sys = { path = "../rusttier-sys" }
+rusttier-sys = { path = "../rusttier-sys", version = "0.1.0" }
 socket2 = "0.6"
 tempfile = "3.27"
 tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
@@ -38,5 +40,5 @@ socket2 = { version = "0.6", features = ["all"] }
 windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock", "Win32_Security_Authorization", "Win32_Storage_FileSystem"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-rusttier-linux = { path = "../rusttier-linux" }
+rusttier-linux = { path = "../rusttier-linux", version = "0.1.0" }
 tun-rs = { version = "2.8", features = ["async_tokio"] }
