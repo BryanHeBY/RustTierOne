@@ -741,7 +741,7 @@ fn direct_moon_speed_test_only_uses_authenticated_exact_routes() {
 
     #[derive(Default)]
     struct State {
-        normal: usize,
+        normal: Vec<(std::net::SocketAddr, Vec<u8>)>,
         sent: Vec<OutgoingPacket>,
         received: Vec<(DirectUserMessagePath, Vec<u8>)>,
     }
@@ -749,8 +749,11 @@ fn direct_moon_speed_test_only_uses_authenticated_exact_routes() {
     struct DirectHost(Rc<RefCell<State>>);
 
     impl Host for DirectHost {
-        fn send_wire(&mut self, _: WirePacket<'_>) -> io::Result<()> {
-            self.0.borrow_mut().normal += 1;
+        fn send_wire(&mut self, packet: WirePacket<'_>) -> io::Result<()> {
+            self.0
+                .borrow_mut()
+                .normal
+                .push((packet.remote, packet.payload.to_vec()));
             Ok(())
         }
 
@@ -827,7 +830,7 @@ fn direct_moon_speed_test_only_uses_authenticated_exact_routes() {
         remote: client_address,
     };
     assert!(!root.reply_moon_speed_message(unobserved, b"reply").unwrap());
-    let normal = client_host.borrow().normal;
+    let normal = client_host.borrow().normal.len();
     let target = ResolvedMoonEndpoint::udp(world, root.id().as_u64(), root_address);
     let wrong_world = ResolvedMoonEndpoint::udp(world + 1, root.id().as_u64(), root_address);
     assert!(
@@ -840,7 +843,7 @@ fn direct_moon_speed_test_only_uses_authenticated_exact_routes() {
             .send_moon_speed_message(target, None, b"speed")
             .unwrap()
     );
-    assert_eq!(client_host.borrow().normal, normal);
+    assert_eq!(client_host.borrow().normal.len(), normal);
     let outbound = client_host.borrow_mut().sent.pop().unwrap();
     assert_eq!((outbound.socket, outbound.remote), (-1, root_address));
     root.receive_wire(
@@ -901,9 +904,61 @@ fn direct_moon_speed_test_only_uses_authenticated_exact_routes() {
         observed_root.socket,
     )
     .unwrap();
-    assert!(client.start_moon_diagnostic(diagnostic).unwrap().is_some());
-    let probe = client_host.borrow_mut().sent.pop().unwrap();
-    assert_eq!((probe.socket, probe.remote), (9, root_address));
+    assert!(
+        !client
+            .send_moon_speed_message(diagnostic, Some(10), b"wrong")
+            .unwrap()
+    );
+    assert!(client_host.borrow().sent.is_empty());
+    for socket in [None, Some(9)] {
+        assert!(
+            client
+                .send_moon_speed_message(diagnostic, socket, b"pinned")
+                .unwrap()
+        );
+        let packet = client_host.borrow_mut().sent.pop().unwrap();
+        assert_eq!((packet.socket, packet.remote), (9, root_address));
+    }
+
+    // Two simultaneous probes of the same root and remote must not consume
+    // each other's authenticated HELLO replies, even on a usable local socket.
+    let other =
+        ResolvedMoonEndpoint::udp_on_socket(world, root.id().as_u64(), root_address, 10).unwrap();
+    let first = client.start_moon_diagnostic(diagnostic).unwrap().unwrap();
+    let second = client.start_moon_diagnostic(other).unwrap().unwrap();
+    assert_ne!(first, second);
+    assert_eq!(client_host.borrow().normal.len(), normal);
+    let probes = std::mem::take(&mut client_host.borrow_mut().sent);
+    assert_eq!(probes.len(), 2);
+    let mut wrong_port = root_address;
+    wrong_port.set_port(root_address.port() + 1);
+    for (probe, (local, other_local, id, other_id)) in probes
+        .into_iter()
+        .zip([(9, 10, first, second), (10, 9, second, first)])
+    {
+        assert_eq!((probe.socket, probe.remote), (local, root_address));
+        root_host.borrow_mut().normal.clear();
+        root.receive_wire(now + 3, 23, client_address, &probe.payload, &mut deadline)
+            .unwrap();
+        let replies = std::mem::take(&mut root_host.borrow_mut().normal);
+        for (socket, source, accepted) in [
+            (-2, root_address, false), // Relay
+            (other_local, root_address, false),
+            (local, wrong_port, false),
+            (local, root_address, true),
+            (local, root_address, false),
+        ] {
+            for (destination, payload) in &replies {
+                if *destination == client_address {
+                    client
+                        .receive_wire(now + 4, socket, source, payload, &mut deadline)
+                        .unwrap();
+                }
+            }
+            assert_eq!(client.moon_diagnostic_latency(id).is_some(), accepted);
+            assert_eq!(client.moon_diagnostic_latency(other_id), None);
+        }
+    }
 
     // A small control message can succeed on a path that cannot fit a
     // measurement. Test both kinds of socket at the native callback, where

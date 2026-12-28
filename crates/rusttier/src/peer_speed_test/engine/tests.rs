@@ -1503,20 +1503,132 @@ fn new_measurement_waits_for_the_previous_responder_slot_after_lost_complete() {
 
 #[cfg(feature = "moon-endpoints")]
 #[test]
-fn composed_moon_plan_keeps_the_first_authenticated_socket_across_keys() {
+fn pinned_moon_open_avoids_fanout_race_with_a_one_way_path() {
     use crate::{DirectUserMessagePath, ResolvedMoonEndpoint};
 
-    let address = "192.0.2.10:9993".parse().unwrap();
-    let endpoint = ResolvedMoonEndpoint::udp(13, SERVER, address);
-    let server_path = DirectUserMessagePath {
+    let reachable = DirectUserMessagePath {
         origin: NodeId(CLIENT),
         socket: 19,
         remote: "192.0.2.20:46000".parse().unwrap(),
     };
+    let one_way = DirectUserMessagePath {
+        remote: "192.0.2.21:46001".parse().unwrap(),
+        ..reachable
+    };
+    let root = DirectUserMessagePath {
+        origin: NodeId(SERVER),
+        socket: 17,
+        remote: "192.0.2.10:9993".parse().unwrap(),
+    };
+    for endpoint in [
+        ResolvedMoonEndpoint::udp(13, SERVER, root.remote),
+        ResolvedMoonEndpoint::udp_on_socket(13, SERVER, root.remote, root.socket).unwrap(),
+    ] {
+        let (mut client, mut server) = (Engine::default(), Engine::default());
+        let (mut cw, mut sw) = (TestLink::new(SERVER), TestLink::new(CLIENT));
+        let (reply, mut result) = tokio::sync::oneshot::channel();
+        let start = Instant::now();
+        client.measure_moon(
+            &mut cw,
+            endpoint,
+            NETWORK,
+            (options(), PeerMeasurementMode::Ping),
+            (reply, PeerMeasurementObserver::default()),
+            start,
+        );
+        let mut challenge_paths = Vec::new();
+        for tick in 1..=600 {
+            let now = start + TICK * tick;
+            for (packet, route) in std::mem::take(&mut cw.outgoing)
+                .into_iter()
+                .zip(std::mem::take(&mut cw.routes))
+            {
+                let Route::Moon { socket, .. } = route else {
+                    panic!("not a Moon request")
+                };
+                // Fanout delivers the same Open twice. The one-way copy always
+                // arrives first and the responder binds that key to its source.
+                if socket.is_none() {
+                    server.receive_direct(&mut sw, one_way, &packet, now);
+                } else {
+                    assert_eq!(socket, Some(root.socket));
+                }
+                server.receive_direct(&mut sw, reachable, &packet, now);
+            }
+            for (packet, route) in std::mem::take(&mut sw.outgoing)
+                .into_iter()
+                .zip(std::mem::take(&mut sw.routes))
+            {
+                let Route::DirectReply(path) = route else {
+                    panic!("not a direct response")
+                };
+                if matches!(
+                    message(&packet),
+                    Message::ChallengeOperation(Operation::Ping, _)
+                ) {
+                    challenge_paths.push(path);
+                }
+                // Only the route determines whether the response gets back.
+                if path == reachable {
+                    client.receive_direct(&mut cw, root, &packet, now);
+                } else {
+                    assert_eq!(path, one_way);
+                }
+            }
+            client.tick(&mut cw, now);
+            server.tick(&mut sw, now);
+            if !client.active() {
+                break;
+            }
+        }
+        assert!(!challenge_paths.is_empty());
+        let result = result.try_recv().unwrap();
+        if endpoint.local_socket().is_some() {
+            assert!(challenge_paths.iter().all(|&path| path == reachable));
+            assert_eq!(result.unwrap().local_socket, root.socket);
+        } else {
+            assert!(challenge_paths.iter().all(|&path| path == one_way));
+            assert!(matches!(
+                result,
+                Err(PeerSpeedTestError::MeasurementUnconfirmed)
+            ));
+        }
+    }
+}
+
+#[cfg(feature = "moon-endpoints")]
+#[test]
+fn composed_moon_plan_keeps_the_first_authenticated_socket_across_keys() {
+    let address = "192.0.2.10:9993".parse().unwrap();
+    run_composed_moon_plan(crate::ResolvedMoonEndpoint::udp(13, SERVER, address));
+}
+
+#[cfg(feature = "moon-endpoints")]
+#[test]
+fn composed_moon_plan_pins_even_the_first_open_to_the_authenticated_udp_socket() {
+    let address = "[fd30:1::2]:9993".parse().unwrap();
+    run_composed_moon_plan(
+        crate::ResolvedMoonEndpoint::udp_on_socket(13, SERVER, address, 17).unwrap(),
+    );
+}
+
+#[cfg(feature = "moon-endpoints")]
+fn run_composed_moon_plan(endpoint: crate::ResolvedMoonEndpoint) {
+    use crate::DirectUserMessagePath;
+
+    let server_path = DirectUserMessagePath {
+        origin: NodeId(CLIENT),
+        socket: 19,
+        remote: if endpoint.address.is_ipv4() {
+            "192.0.2.20:46000".parse().unwrap()
+        } else {
+            "[fd30:1::1]:46000".parse().unwrap()
+        },
+    };
     let client_path = DirectUserMessagePath {
         origin: NodeId(SERVER),
         socket: 17,
-        remote: address,
+        remote: endpoint.address,
     };
     let (mut client, mut server) = (Engine::default(), Engine::default());
     let (mut cw, mut sw) = (TestLink::new(SERVER), TestLink::new(CLIENT));
@@ -1535,16 +1647,19 @@ fn composed_moon_plan_keeps_the_first_authenticated_socket_across_keys() {
     );
     for tick in 1..1200 {
         let now = start + TICK * tick;
+        assert_eq!(cw.outgoing.len(), cw.routes.len());
         for (packet, route) in std::mem::take(&mut cw.outgoing)
             .into_iter()
             .zip(std::mem::take(&mut cw.routes))
         {
-            match message(&packet) {
-                Message::OpenOperation(Operation::Ping, _) => {}
-                _ => assert!(
-                    matches!(route, Route::Moon { endpoint: selected, socket: Some(17) } if selected == endpoint)
-                ),
-            }
+            let expected = if matches!(message(&packet), Message::OpenOperation(Operation::Ping, _))
+            {
+                endpoint.local_socket()
+            } else {
+                Some(17)
+            };
+            assert!(matches!(route, Route::Moon { endpoint: selected, socket }
+                if selected == endpoint && socket == expected));
             server.receive_direct(&mut sw, server_path, &packet, now);
         }
         for (packet, route) in std::mem::take(&mut sw.outgoing)
@@ -1552,10 +1667,9 @@ fn composed_moon_plan_keeps_the_first_authenticated_socket_across_keys() {
             .zip(std::mem::take(&mut sw.routes))
         {
             assert!(matches!(route, Route::DirectReply(received) if received == server_path));
-            if matches!(
-                message(&packet),
-                Message::ChallengeOperation(Operation::Download | Operation::Upload, _)
-            ) {
+            if let Message::ChallengeOperation(operation, _) = message(&packet)
+                && (operation != Operation::Ping || endpoint.local_socket().is_some())
+            {
                 client.receive_direct(
                     &mut cw,
                     DirectUserMessagePath {
@@ -1584,6 +1698,72 @@ fn composed_moon_plan_keeps_the_first_authenticated_socket_across_keys() {
     assert_eq!(result.measurement.network_id, NETWORK);
     assert!(result.measurement.download.unwrap().bytes_received > 8 * 1024 * 1024);
     assert!(result.measurement.upload.unwrap().bytes_received > 8 * 1024 * 1024);
+}
+
+#[cfg(feature = "moon-endpoints")]
+#[test]
+fn pinned_moon_rejects_unrelated_replies_and_cancels_only_on_the_selected_socket() {
+    use crate::{DirectUserMessagePath, ResolvedMoonEndpoint};
+
+    let address = "192.0.2.10:9993".parse().unwrap();
+    let endpoint = ResolvedMoonEndpoint::udp_on_socket(13, SERVER, address, 17).unwrap();
+    let mut engine = Engine::default();
+    let mut wire = TestLink::new(SERVER);
+    let start = Instant::now();
+    let mut begin = |network| {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        engine.measure_moon(
+            &mut wire,
+            endpoint,
+            network,
+            (options(), PeerMeasurementMode::Both),
+            (reply, PeerMeasurementObserver::default()),
+            start,
+        );
+        result
+    };
+    assert!(matches!(
+        begin(NETWORK + 1).try_recv().unwrap(),
+        Err(PeerSpeedTestError::Unauthorized)
+    ));
+    let result = begin(NETWORK);
+    assert_eq!(wire.outgoing.len(), 1);
+    let (key, _) = Message::decode(&wire.outgoing[0]).unwrap();
+    let challenge =
+        Message::ChallengeOperation(Operation::Ping, 39).encode(key, &[0; PAYLOAD_BYTES]);
+
+    for (origin, socket, remote) in [
+        (SERVER + 1, 17, address),
+        (SERVER, 18, address),
+        (SERVER, -2, address), // Relay
+        (SERVER, 17, "192.0.2.11:9993".parse().unwrap()),
+        (SERVER, 17, "192.0.2.10:9994".parse().unwrap()),
+    ] {
+        let other = DirectUserMessagePath {
+            origin: NodeId(origin),
+            socket,
+            remote,
+        };
+        assert!(!Route::moon(endpoint).accepts(Route::DirectReply(other)));
+        engine.receive_direct(&mut wire, other, &challenge, start + TICK);
+    }
+    engine.receive_from(&mut wire, SERVER, Route::Peer, &challenge, start + TICK);
+    assert!(matches!(
+        engine.session.as_ref().unwrap().stage,
+        Stage::Opening
+    ));
+    drop(result);
+    engine.tick(&mut wire, start + TICK * 2);
+    assert!(!engine.active());
+    assert_eq!(wire.outgoing.len(), 2);
+    assert_eq!(message(&wire.outgoing[1]), Message::Cancel);
+    assert_eq!(wire.routes.len(), 2);
+    for route in wire.routes {
+        assert!(matches!(
+            route,
+            Route::Moon { endpoint: sent_to, socket: Some(17) } if sent_to == endpoint
+        ));
+    }
 }
 
 #[test]

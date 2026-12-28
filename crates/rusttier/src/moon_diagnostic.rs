@@ -47,9 +47,12 @@ impl MoonTcpStreams {
     /// Measure an authenticated round trip to the given Moon endpoint.
     ///
     /// A TCP connection must already be connected to the requested address and use
-    /// the host's underlay policy. Pass `None` to probe UDP. The caller controls
-    /// the deadline by canceling this future. Any temporary TCP stream is closed
-    /// when the probe finishes or is canceled.
+    /// the host's underlay policy. Passing `None` lets the host select UDP
+    /// sockets, which can send the probe on more than one interface. For a
+    /// single UDP binding, call [NodeHandle::probe_moon_path] with
+    /// [ResolvedMoonEndpoint::udp_on_socket]. The caller controls the deadline
+    /// by canceling this future. Any temporary TCP stream is closed when the
+    /// probe finishes or is canceled.
     pub async fn probe_moon_path(
         &self,
         node: &NodeHandle,
@@ -68,8 +71,10 @@ impl MoonTcpStreams {
     /// Measure throughput on an exact UDP endpoint or a host-connected Moon TCP stream.
     ///
     /// The caller applies physical network and socket-protection policy before
-    /// supplying a connected TCP stream. Pass `None` to use UDP. The temporary
-    /// stream is closed when the test completes or its future is dropped.
+    /// supplying a connected TCP stream. The temporary stream is closed when
+    /// the test completes or its future is dropped. With `None`, UDP opens
+    /// without a local socket selection. To pin the first packet too, pass
+    /// [ResolvedMoonEndpoint::udp_on_socket] to [NodeHandle::moon_speed_test].
     #[cfg(feature = "peer-speed-test")]
     pub async fn speed_test_moon_path(
         &self,
@@ -103,7 +108,10 @@ impl MoonTcpStreams {
             .ok_or(crate::PeerSpeedTestError::Unavailable)?
     }
 
-    /// Measure on the exact physical route; one attached stream is held for the entire suite.
+    /// Measure on the selected remote endpoint, retaining one attached TCP
+    /// stream for the entire suite. For UDP, `None` leaves the opening socket
+    /// unspecified. Pass a probed [ResolvedMoonEndpoint::udp_on_socket] to
+    /// [NodeHandle::moon_measurement_with_observer] to pin the entire suite.
     #[cfg(feature = "peer-speed-test")]
     pub async fn measurement_moon_path(
         &self,

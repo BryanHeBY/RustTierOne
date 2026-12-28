@@ -50,7 +50,8 @@ impl Route {
             (Self::DirectReply(expected), Self::DirectReply(received)) => expected == received,
             #[cfg(feature = "moon-endpoints")]
             (Self::Moon { endpoint, socket }, Self::DirectReply(received)) => {
-                crate::moon_diagnostic::same_moon_address(endpoint.address, received.remote)
+                endpoint.root == received.origin.as_u64()
+                    && crate::moon_diagnostic::same_moon_address(endpoint.address, received.remote)
                     && socket.is_none_or(|id| id == received.socket)
                     && received.socket >= 0
                     && (received.socket >= crate::moon_tcp::FIRST_STREAM_SOCKET)
@@ -64,7 +65,9 @@ impl Route {
     #[cfg(feature = "moon-endpoints")]
     pub(super) fn bind(&mut self, source: Self) {
         if let (Self::Moon { socket, .. }, Self::DirectReply(path)) = (self, source) {
-            *socket = Some(path.socket);
+            // Only unbound UDP may learn a socket from its first challenge.
+            // Subsequent operations keep the original physical path.
+            socket.get_or_insert(path.socket);
         }
     }
 }
