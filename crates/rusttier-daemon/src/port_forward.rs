@@ -720,6 +720,29 @@ mod tests {
             .port()
     }
 
+    fn reserve_forwarding_ports(
+        count: u16,
+    ) -> (u16, Vec<std::net::TcpListener>, Vec<std::net::UdpSocket>) {
+        for _ in 0..32 {
+            let first = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let base = first.local_addr().unwrap().port();
+            let Some(end) = base.checked_add(count - 1) else {
+                continue;
+            };
+            let tcp = (base + 1..=end)
+                .map(|port| std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)))
+                .collect::<std::io::Result<Vec<_>>>();
+            let udp = (base..=end)
+                .map(|port| std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port)))
+                .collect::<std::io::Result<Vec<_>>>();
+            if let (Ok(mut tcp), Ok(udp)) = (tcp, udp) {
+                tcp.push(first);
+                return (base, tcp, udp);
+            }
+        }
+        panic!("could not reserve a block of {count} forwarding ports");
+    }
+
     fn loopback_endpoint() -> TapListenEndpoint {
         TapListenEndpoint {
             ifindex: 0,
@@ -874,12 +897,12 @@ mod tests {
             }
         });
 
-        let tcp_listen = free_tcp_port();
-        let udp_listen = free_udp_port();
-        let both_listen = free_tcp_port();
-        let range_a = free_tcp_port();
-        let range_b = range_a.checked_add(1).unwrap_or(range_a - 1);
-        let range_base = range_a.min(range_b);
+        // Rules share one port namespace even when their protocols differ.
+        let (tcp_listen, tcp_reservations, udp_reservations) = reserve_forwarding_ports(6);
+        let udp_listen = tcp_listen + 1;
+        let both_listen = tcp_listen + 2;
+        let range_base = tcp_listen + 3;
+        let loop_listen = tcp_listen + 5;
 
         let controller = PortForwardController::new(TapStates::default());
         // Enabled without RT addresses reports warning and binds zero listeners.
@@ -903,6 +926,7 @@ mod tests {
         assert!(!status.active.warnings.is_empty());
 
         controller.set_endpoints(vec![loopback_endpoint()]).await;
+        drop((tcp_reservations, udp_reservations));
         let status = controller
             .apply(PortForwardConfig {
                 enabled: true,
@@ -944,7 +968,7 @@ mod tests {
                     // Self-loop targeting active loopback RT listener must be skipped with warning.
                     PortForwardRule {
                         protocol: PortForwardProtocol::Tcp,
-                        listen_port: free_tcp_port(),
+                        listen_port: loop_listen,
                         target_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
                         target_port: tcp_listen,
                         enabled: true,
