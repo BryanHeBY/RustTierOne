@@ -91,9 +91,13 @@ impl UnderlayPolicy {
     }
 
     pub(super) fn allows_peer(&self, node: Option<NodeId>, address: IpAddr) -> bool {
+        self.allows_peer_id(node.map(NodeId::as_u64), address)
+    }
+
+    fn allows_peer_id(&self, node: Option<u64>, address: IpAddr) -> bool {
         self.allows_address(address)
             && node
-                .and_then(|node| self.peers.get(&node.as_u64()))
+                .and_then(|id| self.peers.get(&id))
                 .is_none_or(|peer| !peer.blocked.iter().any(|prefix| prefix.contains(&address)))
     }
 
@@ -156,6 +160,8 @@ impl UnderlayPolicy {
 pub(crate) struct Underlay {
     policy: Arc<watch::Sender<UnderlayPolicy>>,
     interface_events: Arc<watch::Sender<()>>,
+    #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
+    pub(super) moon_udp_events: watch::Sender<()>,
     #[cfg(any(target_os = "linux", target_os = "android"))]
     topology: Arc<RwLock<Option<RoutingTopology>>>,
     taps: TapStates,
@@ -166,6 +172,8 @@ impl Underlay {
         Self {
             policy: Arc::new(watch::Sender::new(policy)),
             interface_events: Arc::new(watch::Sender::new(())),
+            #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
+            moon_udp_events: watch::Sender::new(()),
             #[cfg(any(target_os = "linux", target_os = "android"))]
             topology: Arc::new(RwLock::new(None)),
             taps,
@@ -177,13 +185,15 @@ impl Underlay {
     }
 
     pub fn update(&self, policy: UnderlayPolicy) {
-        self.policy.send_if_modified(|previous| {
+        if self.policy.send_if_modified(|previous| {
             if *previous == policy {
                 return false;
             }
             *previous = policy;
             true
-        });
+        }) {
+            self.moon_udp_changed();
+        }
     }
 
     pub fn subscribe(&self) -> watch::Receiver<UnderlayPolicy> {
@@ -197,6 +207,12 @@ impl Underlay {
 
     pub(super) fn interfaces_changed(&self) {
         self.interface_events.send_replace(());
+        self.moon_udp_changed();
+    }
+
+    pub(super) fn moon_udp_changed(&self) {
+        #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
+        self.moon_udp_events.send_replace(());
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -245,7 +261,7 @@ impl Underlay {
         true
     }
 
-    pub(super) fn allows_active_tcp_binding(&self, binding: &Binding, remote: SocketAddr) -> bool {
+    pub(super) fn allows_active_binding(&self, binding: &Binding, remote: SocketAddr) -> bool {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if crate::config::mobile_underlay_enabled()
             && !is_local_or_same_subnet(binding, remote.ip())
@@ -273,7 +289,7 @@ impl Underlay {
             if self
                 .bindings()
                 .is_ok_and(|bindings| !bindings.contains(binding))
-                || !self.allows_active_tcp_binding(binding, remote)
+                || !self.allows_active_binding(binding, remote)
             {
                 return;
             }
@@ -303,8 +319,12 @@ impl Underlay {
     }
 
     pub(super) fn allows_peer(&self, node: Option<NodeId>, address: IpAddr) -> bool {
+        self.allows_peer_id(node.map(NodeId::as_u64), address)
+    }
+
+    pub(super) fn allows_peer_id(&self, node: Option<u64>, address: IpAddr) -> bool {
         // Physical paths must not recurse through any of this node's TAPs.
-        !self.taps.contains_address(address) && self.policy().allows_peer(node, address)
+        !self.taps.contains_address(address) && self.policy().allows_peer_id(node, address)
     }
 
     pub(crate) fn bindings(&self) -> io::Result<BTreeSet<Binding>> {
@@ -503,7 +523,7 @@ mod tests {
         assert!(!underlay.is_preferred_binding(&cell_binding));
         let public_remote: SocketAddr = "203.0.113.10:9993".parse().unwrap();
         let loopback_remote: SocketAddr = "127.0.0.1:9993".parse().unwrap();
-        assert!(underlay.allows_active_tcp_binding(&wifi_binding, public_remote));
+        assert!(underlay.allows_active_binding(&wifi_binding, public_remote));
 
         let mobile = crate::config::mobile_underlay_enabled();
         assert_eq!(
@@ -540,9 +560,9 @@ mod tests {
             !mobile
         );
         assert_eq!(
-            underlay.allows_active_tcp_binding(&wifi_binding, public_remote),
+            underlay.allows_active_binding(&wifi_binding, public_remote),
             !mobile
         );
-        assert!(underlay.allows_active_tcp_binding(&wifi_binding, loopback_remote));
+        assert!(underlay.allows_active_binding(&wifi_binding, loopback_remote));
     }
 }

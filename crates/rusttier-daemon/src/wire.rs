@@ -6,6 +6,8 @@ mod interfaces;
 #[cfg(any(windows, target_os = "macos"))]
 #[path = "wire/poll_interfaces.rs"]
 mod interfaces;
+#[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
+mod moon_udp;
 mod nat;
 mod ports;
 mod relay;
@@ -33,6 +35,8 @@ use ports::{Ports, SecondaryRecovery};
 use status::PublishedTransport;
 
 pub use datagram::DatagramTransport;
+#[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
+pub(crate) use moon_udp::MoonUdpBinding;
 pub use ports::{PortOptions, TransportOptions};
 pub use relay::RelaySettings;
 pub use status::TransportStatus;
@@ -95,7 +99,7 @@ impl MoonTcpBinding {
             if current_bindings.is_some_and(|bindings| !bindings.contains(binding)) {
                 return false;
             }
-            if !underlay.allows_active_tcp_binding(binding, remote) {
+            if !underlay.allows_active_binding(binding, remote) {
                 return false;
             }
         }
@@ -191,12 +195,14 @@ impl Interfaces {
             interfaces,
             DatagramTransport {
                 incoming: Mutex::new(datagrams),
-                bindings,
+                bindings: bindings.clone(),
                 relay: relay.clone(),
                 underlay: underlay.clone(),
                 traffic: traffic.clone(),
             },
             TransportStatus {
+                #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
+                bindings: Arc::downgrade(&bindings),
                 relay,
                 traffic,
                 published: status,
@@ -293,6 +299,10 @@ impl Interfaces {
                     #[cfg(any(target_os = "linux", target_os = "android"))]
                     match event {
                         Ok(()) => {
+                            // A gateway or rule can change without changing any socket
+                            // or the set of preferred interfaces.
+                            #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
+                            self.underlay.moon_udp_changed();
                             if route_refresh_at.is_none() {
                                 route_refresh_at = Some(Instant::now() + ROUTE_DEBOUNCE);
                             }
@@ -358,6 +368,10 @@ impl Interfaces {
                 }
                 if periodic {
                     let resumed = self.relay.read().unwrap().poll(now, SystemTime::now());
+                    #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
+                    if resumed {
+                        self.underlay.moon_udp_changed();
+                    }
                     let online = if automatic && result.is_ok() {
                         match node.is_online().await {
                             Ok(online) => online,

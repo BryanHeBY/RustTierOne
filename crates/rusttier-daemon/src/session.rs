@@ -403,7 +403,7 @@ pub(super) async fn run(
         &token,
         taps.clone(),
         policies.clone(),
-        transport_status,
+        transport_status.clone(),
         control::LocalManagement {
             home_dir: home.to_owned(),
             config: source,
@@ -416,6 +416,8 @@ pub(super) async fn run(
                 moon_preferences.clone(),
                 moon_streams.clone(),
                 underlay.clone(),
+                #[cfg(feature = "peer-speed-test")]
+                transport_status,
             )),
             #[cfg(any(target_os = "linux", target_os = "android"))]
             policy_rules: policy_rules.clone(),

@@ -84,14 +84,14 @@ async fn measurement(
 ) -> super::peer_speed_test::MeasurementResponse {
     use super::peer_speed_test::{
         measurement_limits, measurement_observer, measurement_reply, network_for_test,
-        respond_with_partial, sdk_mode,
+        respond_with_diagnostics, sdk_mode,
     };
     use rusttier_management_client::peer_speed_test::{
         MoonSpeedTestEndpoint, PeerMeasurementReply,
     };
 
     let id = moon_id(&id)?;
-    respond_with_partial(&headers, move |progress| async move {
+    respond_with_diagnostics(&headers, move |progress| async move {
         let Some((service, (root, endpoint))) = configured_measurement_endpoint(
             &control,
             id,
@@ -102,23 +102,30 @@ async fn measurement(
         )
         .await?
         else {
-            return Ok((PeerMeasurementReply::Unavailable, None));
+            return Ok((PeerMeasurementReply::Unavailable, None, None));
         };
         let Some(network) =
             network_for_test(&control.node, root, request.options.network_id.as_deref()).await?
         else {
-            return Ok((PeerMeasurementReply::SharedNetworkRequired, None));
+            return Ok((PeerMeasurementReply::SharedNetworkRequired, None, None));
         };
         let label = endpoint.to_string();
         let (observer, confirmed) = measurement_observer(progress);
-        match service
+        let is_udp = endpoint.transport() == rusttier::MoonTransport::Udp;
+        let mut diagnostics =
+            rusttier_management_client::peer_speed_test::MoonMeasurementDiagnostics::default();
+        let (reply, partial) = match service
             .measurement(
                 &control.node,
-                (id, root, endpoint),
-                request.address,
-                network,
-                measurement_limits(&request.options),
-                (sdk_mode(mode), observer),
+                crate::moon_probe::MoonTest {
+                    target: (id, root, endpoint),
+                    requested_address: request.address,
+                    network_id: network,
+                    options: measurement_limits(&request.options),
+                },
+                sdk_mode(mode),
+                observer,
+                &mut diagnostics,
             )
             .await
         {
@@ -132,7 +139,8 @@ async fn measurement(
                 &confirmed,
             ),
             Err(error) => measurement_reply(Err(error), None, &confirmed),
-        }
+        }?;
+        Ok((reply, partial, is_udp.then_some(diagnostics)))
     })
     .await
 }
@@ -170,10 +178,12 @@ async fn speed_test(
         match service
             .speed_test(
                 &control.node,
-                (id, root, endpoint),
-                request.address,
-                network,
-                limits(&request.options, progress.is_some()),
+                crate::moon_probe::MoonTest {
+                    target: (id, root, endpoint),
+                    requested_address: request.address,
+                    network_id: network,
+                    options: limits(&request.options, progress.is_some()),
+                },
                 progress,
             )
             .await

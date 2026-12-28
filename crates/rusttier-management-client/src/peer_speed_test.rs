@@ -93,6 +93,118 @@ pub struct MoonSpeedTestEndpoint {
     pub address: SocketAddr,
 }
 
+/// Physical UDP path used for a single Moon measurement or authentication attempt.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoonMeasurementPath {
+    /// Exact address and port from the approved endpoint resolution.
+    pub remote: SocketAddr,
+    /// Egress interface when available from the socket binding.
+    pub interface: Option<String>,
+    /// Address and port of the existing daemon socket.
+    pub local: SocketAddr,
+    /// Daemon-local socket identifier, valid for this binding only.
+    pub socket_id: i64,
+}
+
+/// Metadata from the daemon for one independent Moon measurement.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoonMeasurementDiagnostics {
+    /// Number of eligible address and socket pairs.
+    pub candidate_count: usize,
+    /// Number of authentication attempts made.
+    pub attempted_count: usize,
+    /// Last attempted pair. This does not imply that the root authenticated.
+    pub attempted_path: Option<MoonMeasurementPath>,
+    /// Authenticated path pinned for measurement, if one was established.
+    pub selected_path: Option<MoonMeasurementPath>,
+    /// Last control or transfer stage reached, even if no progress was emitted.
+    pub stage: String,
+    /// Machine-readable terminal reason, separate from the legacy outcome.
+    pub reason: String,
+}
+
+/// Specific path failures which the legacy measurement outcome cannot represent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MoonMeasurementFailure {
+    /// The selected endpoint could not be resolved.
+    ResolveFailed,
+    /// The peer explicitly does not support the operation.
+    Unsupported,
+    /// No permitted socket can reach the endpoint.
+    NoDirectPath,
+    /// No candidate received an authenticated reply from the selected root.
+    PathAuthenticationFailed,
+    /// The pinned socket or its underlay became invalid.
+    PathChanged,
+    /// No reply arrived before the handshake deadline.
+    HandshakeTimeout,
+    /// The peer did not confirm the handshake. This does not prove lack of support.
+    HandshakeUnconfirmed,
+    /// The data phase could not produce a complete report.
+    TransferFailed,
+}
+
+impl MoonMeasurementDiagnostics {
+    /// Use the normal outcome for other failures and older or unknown reason codes.
+    pub fn path_failure(&self) -> Option<MoonMeasurementFailure> {
+        use MoonMeasurementFailure::*;
+        Some(match self.reason.as_str() {
+            "resolve-failed" => ResolveFailed,
+            "unsupported" => Unsupported,
+            "no-direct-path" => NoDirectPath,
+            "path-authentication-failed" => PathAuthenticationFailed,
+            "path-changed" => PathChanged,
+            "handshake-timeout" => HandshakeTimeout,
+            "handshake-unconfirmed" => HandshakeUnconfirmed,
+            "transfer-failed" => TransferFailed,
+            _ => return None,
+        })
+    }
+}
+
+impl MoonMeasurementFailure {
+    /// Human-readable English explanation shared by the CLI and desktop clients.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::ResolveFailed => "Could not resolve the Moon endpoint.",
+            Self::Unsupported => "The Moon does not support independent measurements.",
+            Self::NoDirectPath => "No eligible direct path to the Moon endpoint.",
+            Self::PathAuthenticationFailed => {
+                "Could not authenticate the Moon on any attempted path."
+            }
+            Self::PathChanged => "The selected Moon path changed or became unavailable.",
+            Self::HandshakeTimeout => "The Moon measurement handshake timed out.",
+            Self::HandshakeUnconfirmed => "The Moon did not confirm the measurement handshake.",
+            Self::TransferFailed => "The Moon data transfer failed.",
+        }
+    }
+}
+
+/// Terminal observation from a management request, including optional extensions.
+#[derive(Debug, Deserialize, PartialEq)]
+pub struct MeasurementResult<R = PeerMeasurementReply> {
+    /// Authoritative outcome, including the report on success.
+    #[serde(flatten)]
+    pub reply: R,
+    /// Independently confirmed transfers retained on permitted partial failures.
+    pub confirmed: Option<PeerMeasurementReport>,
+    /// Only present for Moon tests on services with path diagnostics.
+    pub diagnostics: Option<MoonMeasurementDiagnostics>,
+}
+
+impl<R> MeasurementResult<R> {
+    /// A local outcome without a daemon receipt, for example on cancellation.
+    pub fn new(reply: R) -> Self {
+        Self {
+            reply,
+            confirmed: None,
+            diagnostics: None,
+        }
+    }
+}
+
 /// One direction's bounded transfer and delivered throughput.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -449,10 +561,23 @@ impl ManagementClient {
         mode: PeerMeasurementMode,
         on_progress: impl FnMut(PeerSpeedTestProgress),
     ) -> Result<(PeerMeasurementReply, Option<PeerMeasurementReport>), Box<dyn Error>> {
+        self.peer_measurement_with_diagnostics(peer, options, mode, on_progress)
+            .await
+            .map(|result| (result.reply, result.confirmed))
+    }
+
+    /// Return the terminal receipt with confirmed transfers and available path diagnostics.
+    pub async fn peer_measurement_with_diagnostics(
+        &self,
+        peer: &str,
+        options: &PeerSpeedTestRequest,
+        mode: PeerMeasurementMode,
+        on_progress: impl FnMut(PeerSpeedTestProgress),
+    ) -> Result<MeasurementResult, Box<dyn Error>> {
         if peer.len() != 10 || !peer.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err("invalid peer ID".into());
         }
-        self.measurement_with_partial(
+        self.measurement_with_diagnostics(
             &format!("/peer/{peer}/measurement"),
             options,
             mode,
@@ -482,10 +607,23 @@ impl ManagementClient {
         mode: PeerMeasurementMode,
         on_progress: impl FnMut(PeerSpeedTestProgress),
     ) -> Result<(PeerMeasurementReply, Option<PeerMeasurementReport>), Box<dyn Error>> {
+        self.moon_measurement_with_diagnostics(moon, options, mode, on_progress)
+            .await
+            .map(|result| (result.reply, result.confirmed))
+    }
+
+    /// Return the terminal receipt with confirmed transfers and available path diagnostics.
+    pub async fn moon_measurement_with_diagnostics(
+        &self,
+        moon: &str,
+        options: &MoonSpeedTestRequest,
+        mode: PeerMeasurementMode,
+        on_progress: impl FnMut(PeerSpeedTestProgress),
+    ) -> Result<MeasurementResult, Box<dyn Error>> {
         if !matches!(moon.len(), 10 | 16) || !moon.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err("invalid Moon ID".into());
         }
-        self.measurement_with_partial(
+        self.measurement_with_diagnostics(
             &format!("/moon/{moon}/measurement"),
             options,
             mode,
@@ -494,26 +632,24 @@ impl ManagementClient {
         .await
     }
 
-    async fn measurement_with_partial(
+    async fn measurement_with_diagnostics(
         &self,
         path: &str,
         options: &impl Serialize,
         mode: PeerMeasurementMode,
         on_progress: impl FnMut(PeerSpeedTestProgress),
-    ) -> Result<(PeerMeasurementReply, Option<PeerMeasurementReport>), Box<dyn Error>> {
-        let (reply, confirmed) = self.speed_test_stream_with_budget::<PeerMeasurementReply>(
+    ) -> Result<MeasurementResult, Box<dyn Error>> {
+        let mut result = self.speed_test_stream_with_budget::<PeerMeasurementReply>(
             path,
             &serde_json::json!({"mode": mode, "request": options}),
             on_progress,
             Some("the local service does not support client-controlled measurement; update the local service"),
             MEASUREMENT_TIMEOUT,
         ).await?;
-        let partial = if reply.allows_partial() {
-            confirmed.filter(|r| r.download.is_some() || r.upload.is_some())
-        } else {
-            None
-        };
-        Ok((reply, partial))
+        result.confirmed = result.confirmed.filter(|report| {
+            result.reply.allows_partial() && (report.download.is_some() || report.upload.is_some())
+        });
+        Ok(result)
     }
 
     async fn speed_test_stream<R: serde::de::DeserializeOwned>(
@@ -531,7 +667,7 @@ impl ManagementClient {
             MEASUREMENT_TIMEOUT,
         )
         .await
-        .map(|(reply, _)| reply)
+        .map(|result| result.reply)
     }
 
     async fn speed_test_stream_with_budget<R: serde::de::DeserializeOwned>(
@@ -541,7 +677,7 @@ impl ManagementClient {
         mut on_progress: impl FnMut(PeerSpeedTestProgress),
         unsupported: Option<&'static str>,
         budget: Duration,
-    ) -> Result<(R, Option<PeerMeasurementReport>), Box<dyn Error>> {
+    ) -> Result<MeasurementResult<R>, Box<dyn Error>> {
         let data = Bytes::from(serde_json::to_vec(options)?);
         let mut request = self.request(Method::POST, path, Some(data))?;
         request.headers_mut().insert(
@@ -566,7 +702,7 @@ impl ManagementClient {
                     != Some(SPEED_TEST_STREAM_CONTENT_TYPE)
             {
                 let data = crate::success_body(response).await?;
-                return Ok((serde_json::from_slice(&data)?, None));
+                return Ok(serde_json::from_slice(&data)?);
             }
 
             read_progress(response.into_body(), &mut on_progress).await
@@ -595,7 +731,7 @@ impl ManagementClient {
 async fn read_progress<B, R: serde::de::DeserializeOwned>(
     mut body: B,
     mut on_progress: impl FnMut(PeerSpeedTestProgress),
-) -> Result<(R, Option<PeerMeasurementReport>), Box<dyn Error>>
+) -> Result<MeasurementResult<R>, Box<dyn Error>>
 where
     B: hyper::body::Body<Data = Bytes> + Unpin,
     B::Error: Error + 'static,
@@ -604,7 +740,7 @@ where
     while let Some(frame) = body.frame().await {
         if let Ok(chunk) = frame?.into_data() {
             stream.feed(&chunk, &mut on_progress)?;
-            if stream.reply.is_some() {
+            if stream.result.is_some() {
                 return stream.finish_with_partial();
             }
         }
@@ -617,7 +753,7 @@ const MAX_STREAM_BYTES: usize = 128 * 1024;
 const MAX_FRAME_BYTES: usize = 8 * 1024;
 
 // Keep the existing public event shape intact. Older clients ignore fields
-// added to a result frame, and older daemons omit this optional field.
+// added to a result frame, and older daemons omit these optional fields.
 #[derive(Deserialize)]
 #[serde(tag = "event", rename_all = "camelCase")]
 enum ReceivedMeasurementEvent<R> {
@@ -627,6 +763,7 @@ enum ReceivedMeasurementEvent<R> {
     Result {
         reply: R,
         confirmed: Option<Box<PeerMeasurementReport>>,
+        diagnostics: Option<Box<MoonMeasurementDiagnostics>>,
     },
     Error {
         status: u16,
@@ -636,8 +773,7 @@ enum ReceivedMeasurementEvent<R> {
 struct ProgressFrames<R = PeerSpeedTestReply> {
     current: Vec<u8>,
     total: usize,
-    reply: Option<R>,
-    confirmed: Option<PeerMeasurementReport>,
+    result: Option<MeasurementResult<R>>,
 }
 
 impl<R> Default for ProgressFrames<R> {
@@ -645,8 +781,7 @@ impl<R> Default for ProgressFrames<R> {
         Self {
             current: Vec::new(),
             total: 0,
-            reply: None,
-            confirmed: None,
+            result: None,
         }
     }
 }
@@ -662,7 +797,7 @@ impl<R: serde::de::DeserializeOwned> ProgressFrames<R> {
             return Err("speed test stream exceeds the response limit".into());
         }
         for part in data.split_inclusive(|&byte| byte == b'\n') {
-            if self.reply.is_some() {
+            if self.result.is_some() {
                 return Err("unexpected data after speed test result".into());
             }
             if self.current.len() + part.len() > MAX_FRAME_BYTES {
@@ -676,9 +811,16 @@ impl<R: serde::de::DeserializeOwned> ProgressFrames<R> {
             self.current.clear();
             match event {
                 ReceivedMeasurementEvent::Progress { sample } => on_progress(sample),
-                ReceivedMeasurementEvent::Result { reply, confirmed } => {
-                    self.reply = Some(reply);
-                    self.confirmed = confirmed.map(|report| *report);
+                ReceivedMeasurementEvent::Result {
+                    reply,
+                    confirmed,
+                    diagnostics,
+                } => {
+                    self.result = Some(MeasurementResult {
+                        reply,
+                        confirmed: confirmed.map(|report| *report),
+                        diagnostics: diagnostics.map(|metadata| *metadata),
+                    });
                 }
                 ReceivedMeasurementEvent::Error { status } => {
                     let status = StatusCode::from_u16(status)?;
@@ -691,23 +833,69 @@ impl<R: serde::de::DeserializeOwned> ProgressFrames<R> {
 
     #[cfg(test)]
     fn finish(self) -> Result<R, Box<dyn Error>> {
-        self.finish_with_partial().map(|(reply, _)| reply)
+        self.finish_with_partial().map(|result| result.reply)
     }
 
-    fn finish_with_partial(self) -> Result<(R, Option<PeerMeasurementReport>), Box<dyn Error>> {
+    fn finish_with_partial(self) -> Result<MeasurementResult<R>, Box<dyn Error>> {
         if !self.current.is_empty() {
             return Err("incomplete speed test frame".into());
         }
-        match self.reply {
-            Some(reply) => Ok((reply, self.confirmed)),
-            None => Err("speed test ended without a final result".into()),
-        }
+        self.result
+            .ok_or_else(|| "speed test ended without a final result".into())
     }
 }
 
 #[cfg(test)]
 mod progress_tests {
     use super::*;
+
+    #[test]
+    fn moon_authentication_failure_is_reported_without_progress_or_selected_socket() {
+        let data = br#"{"event":"result","reply":{"outcome":"measurement-unconfirmed"},"diagnostics":{"stage":"verify-endpoint","reason":"path-authentication-failed","candidateCount":3,"attemptedCount":2,"attemptedPath":{"interface":"test0","socketId":7,"local":"[2001:db8::1]:41001","remote":"[2001:db8::2]:9993"},"selectedPath":null}}
+"#;
+        let mut frames = ProgressFrames::<PeerMeasurementReply>::default();
+        for chunk in data.chunks(7) {
+            frames
+                .feed(chunk, |_| panic!("no progress expected"))
+                .unwrap();
+        }
+        let result = frames.finish_with_partial().unwrap();
+        assert_eq!(result.reply, PeerMeasurementReply::MeasurementUnconfirmed);
+        assert!(result.confirmed.is_none());
+        let diagnostics = result.diagnostics.unwrap();
+        assert_eq!(
+            diagnostics.path_failure(),
+            Some(MoonMeasurementFailure::PathAuthenticationFailed)
+        );
+        assert_eq!(
+            (diagnostics.candidate_count, diagnostics.attempted_count),
+            (3, 2)
+        );
+        assert!(diagnostics.selected_path.is_none());
+        let path = diagnostics.attempted_path.unwrap();
+        assert_eq!(path.interface.as_deref(), Some("test0"));
+        assert_eq!(path.socket_id, 7);
+        assert_eq!(path.remote, "[2001:db8::2]:9993".parse().unwrap());
+    }
+
+    #[test]
+    fn nonstream_receipts_keep_new_path_metadata_and_old_daemons_still_work() {
+        let old: MeasurementResult = serde_json::from_str(r#"{"outcome":"busy"}"#).unwrap();
+        assert_eq!(old, MeasurementResult::new(PeerMeasurementReply::Busy));
+
+        let new: MeasurementResult = serde_json::from_str(
+            r#"{"outcome":"timed-out","diagnostics":{"stage":"handshake","reason":"handshake-timeout","candidateCount":4,"attemptedCount":1,"selectedPath":{"socketId":2,"local":"192.0.2.1:1234","remote":"192.0.2.2:9993"}}}"#,
+        ).unwrap();
+        assert_eq!(new.reply, PeerMeasurementReply::TimedOut);
+        let diagnostics = new.diagnostics.unwrap();
+        assert_eq!(
+            diagnostics.path_failure(),
+            Some(MoonMeasurementFailure::HandshakeTimeout)
+        );
+        let path = diagnostics.selected_path.unwrap();
+        assert_eq!(path.local, "192.0.2.1:1234".parse().unwrap());
+        assert!(path.interface.is_none());
+    }
 
     #[test]
     fn displayed_metric_and_rate_never_promote_live_samples_once_settled() {
@@ -870,7 +1058,12 @@ mod progress_tests {
         frames
             .feed(data, |_| panic!("unexpected progress"))
             .unwrap();
-        let (outcome, partial) = frames.finish_with_partial().unwrap();
+        let MeasurementResult {
+            reply: outcome,
+            confirmed: partial,
+            diagnostics,
+        } = frames.finish_with_partial().unwrap();
+        assert!(diagnostics.is_none());
         assert_eq!(outcome, PeerMeasurementReply::TimedOut);
         let partial = partial.unwrap();
         assert_eq!(partial.download.unwrap().bytes_received, 2048);
@@ -936,7 +1129,7 @@ mod progress_tests {
         .await
         .expect("terminal reply must not wait for EOF")
         .unwrap();
-        assert_eq!(reply, (PeerSpeedTestReply::Busy, None));
+        assert_eq!(reply, MeasurementResult::new(PeerSpeedTestReply::Busy));
     }
 
     #[test]

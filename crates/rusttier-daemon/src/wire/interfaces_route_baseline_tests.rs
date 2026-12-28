@@ -870,3 +870,65 @@ fn real_linux_private_veth_bound_policy_and_epoch() -> std::io::Result<()> {
     read(second, NEW_TABLE, Some(NEW_GATEWAY))?;
     Ok(())
 }
+
+#[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
+#[tokio::test]
+#[ignore = "private user/net namespace plus built-in or already-loaded veth"]
+async fn real_linux_private_veth_moon_udp_filters_non_egress_and_loses_removed_interface()
+-> std::io::Result<()> {
+    use crate::tap::TapStates;
+    use crate::wire::{Interfaces, RelaySettings, TransportOptions, Underlay, UnderlayPolicy};
+    use std::{io, process::Command};
+
+    require_isolated_loopback()?;
+    if !veth_already_available() {
+        return Err(io::Error::other("fixture requires preloaded veth"));
+    }
+    fn ip(args: &[&str]) -> io::Result<()> {
+        if Command::new("ip").args(args).status()?.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other("private UDP fixture command failed"))
+        }
+    }
+    struct Cleanup;
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = ip(&["link", "del", "moon-eth"]);
+        }
+    }
+    ip(&[
+        "link", "add", "moon-eth", "type", "veth", "peer", "name", "moon-vm",
+    ])?;
+    let _cleanup = Cleanup;
+    ip(&["link", "set", "moon-eth", "up"])?;
+    ip(&["link", "set", "moon-vm", "up"])?;
+    ip(&["addr", "add", "198.51.100.10/24", "dev", "moon-eth"])?;
+    ip(&["addr", "add", "192.0.2.10/24", "dev", "moon-vm"])?;
+    let local = "198.51.100.10".parse().unwrap();
+    let virtual_ip = "192.0.2.10".parse().unwrap();
+    let policy = UnderlayPolicy::new(vec![local, virtual_ip], vec![], vec![], Default::default());
+    let (_interfaces, _transport, status) = Interfaces::bind(
+        Underlay::new(policy, TapStates::default()),
+        0,
+        TransportOptions {
+            relay: RelaySettings {
+                allowed: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(status.config()["listeningOn"].as_array().unwrap().len(), 2);
+    let remote = "198.51.100.20:9993".parse().unwrap();
+    let candidates = status.moon_udp_candidates(1, &[remote]).await;
+    assert_eq!(candidates.len(), 1);
+    let path = &candidates[0];
+    assert_eq!(path.local.ip(), local);
+    assert_eq!(path.interface, "moon-eth");
+    assert!(path.is_usable(&status).await);
+    ip(&["addr", "del", "198.51.100.10/24", "dev", "moon-eth"])?;
+    assert!(!path.is_usable(&status).await);
+    assert!(status.moon_udp_candidates(1, &[remote]).await.is_empty());
+    Ok(())
+}

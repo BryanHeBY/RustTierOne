@@ -91,7 +91,7 @@ impl SocketTable {
         result
     }
 
-    fn by_id(&self, id: i64) -> Option<(&SocketBinding, &BoundSocket)> {
+    pub(super) fn by_id(&self, id: i64) -> Option<(&SocketBinding, &BoundSocket)> {
         self.entries.get_key_value(self.by_id.get(&id)?)
     }
 }
@@ -123,7 +123,7 @@ pub(super) fn bind_socket(binding: &Binding, port: u16) -> io::Result<UdpSocket>
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn bind_egress(socket: &Socket, binding: &Binding, index: NonZeroU32) -> io::Result<()> {
+pub(super) fn bind_egress(socket: &Socket, binding: &Binding, index: NonZeroU32) -> io::Result<()> {
     let bound = if binding.address.is_ipv4() {
         socket.bind_device_by_index_v4(Some(index))
     } else {
@@ -144,7 +144,7 @@ fn bind_egress(socket: &Socket, binding: &Binding, index: NonZeroU32) -> io::Res
 }
 
 #[cfg(windows)]
-fn bind_egress(socket: &Socket, binding: &Binding, index: NonZeroU32) -> io::Result<()> {
+pub(super) fn bind_egress(socket: &Socket, binding: &Binding, index: NonZeroU32) -> io::Result<()> {
     rusttier_windows::socket::reserve_exclusive_address(socket)?;
     rusttier_windows::socket::bind_egress_interface(socket, binding.address, index)
 }

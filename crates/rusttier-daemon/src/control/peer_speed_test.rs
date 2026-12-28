@@ -16,10 +16,11 @@ use rusttier::{
     PeerSpeedTestResult, PeerSpeedTestSupport as SdkSupport,
 };
 use rusttier_management_client::peer_speed_test::{
-    MeasurementEvent, MoonSpeedTestEndpoint, PeerMeasurementMode, PeerMeasurementReply,
-    PeerMeasurementReport, PeerSpeedTestPhase as WirePhase, PeerSpeedTestProgress as WireProgress,
-    PeerSpeedTestReply, PeerSpeedTestReport, PeerSpeedTestRequest, PeerSpeedTestSupport,
-    PeerSpeedTestTransfer, SPEED_TEST_STREAM_CONTENT_TYPE,
+    MeasurementEvent, MoonMeasurementDiagnostics, MoonSpeedTestEndpoint, PeerMeasurementMode,
+    PeerMeasurementReply, PeerMeasurementReport, PeerSpeedTestPhase as WirePhase,
+    PeerSpeedTestProgress as WireProgress, PeerSpeedTestReply, PeerSpeedTestReport,
+    PeerSpeedTestRequest, PeerSpeedTestSupport, PeerSpeedTestTransfer,
+    SPEED_TEST_STREAM_CONTENT_TYPE,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -199,6 +200,15 @@ struct TerminalMeasurement<R> {
     reply: R,
     #[serde(skip_serializing_if = "Option::is_none")]
     confirmed: Option<PeerMeasurementReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diagnostics: Option<MoonMeasurementDiagnostics>,
+}
+
+#[derive(serde::Serialize)]
+struct SingleMeasurement<R> {
+    #[serde(flatten)]
+    reply: R,
+    diagnostics: MoonMeasurementDiagnostics,
 }
 
 pub(super) async fn respond_with_partial<F, R>(
@@ -211,12 +221,40 @@ where
         + 'static,
     R: serde::Serialize + Send + 'static,
 {
+    respond_with_diagnostics(headers, move |progress| {
+        let operation = measure(progress);
+        async move {
+            let (reply, partial) = operation.await?;
+            Ok((reply, partial, None))
+        }
+    })
+    .await
+}
+
+type DiagnosticReply<R> = (
+    R,
+    Option<PeerMeasurementReport>,
+    Option<MoonMeasurementDiagnostics>,
+);
+
+pub(super) async fn respond_with_diagnostics<F, R>(
+    headers: &HeaderMap,
+    measure: impl FnOnce(Progress) -> F,
+) -> MeasurementResponse
+where
+    F: Future<Output = std::result::Result<DiagnosticReply<R>, ApiError>> + Send + 'static,
+    R: serde::Serialize + Send + 'static,
+{
     if headers
         .get(header::ACCEPT)
         .and_then(|value| value.to_str().ok())
         != Some(SPEED_TEST_STREAM_CONTENT_TYPE)
     {
-        return Ok(Json(measure(None).await?.0).into_response());
+        let (reply, _, diagnostics) = measure(None).await?;
+        return Ok(match diagnostics {
+            Some(diagnostics) => Json(SingleMeasurement { reply, diagnostics }).into_response(),
+            None => Json(reply).into_response(),
+        });
     }
 
     let (progress, mut samples) = mpsc::channel(16);
@@ -225,6 +263,7 @@ where
     tokio::spawn(async move {
         tokio::pin!(measurement);
         let mut open = true;
+        let mut last_phase = None;
         let result = loop {
             tokio::select! {
                 // Dropping the measurement releases its cancellation-aware SDK reply.
@@ -232,6 +271,7 @@ where
                 () = frames.closed() => return,
                 sample = samples.recv(), if open => {
                     if let Some(sample) = sample {
+                        last_phase = Some(sample.phase);
                         publish_sample(&frames, sample);
                     } else {
                         open = false;
@@ -243,14 +283,30 @@ where
         // The measurement can send its last sample and return in the same poll.
         // Drain at most the fixed-size sample queue before writing the terminal reply.
         while let Ok(sample) = samples.try_recv() {
+            last_phase = Some(sample.phase);
             publish_sample(&frames, sample);
         }
         let terminal = match result {
-            Ok((reply, confirmed)) => encode(&TerminalMeasurement {
-                event: "result",
-                reply,
-                confirmed,
-            }),
+            Ok((reply, confirmed, mut diagnostics)) => {
+                if let Some(diag) = &mut diagnostics
+                    && let Some(phase) = last_phase
+                    && diag.stage != "complete"
+                    && diag.reason != "handshake-timeout"
+                {
+                    diag.stage = match phase {
+                        PeerSpeedTestPhase::Latency => "ping",
+                        PeerSpeedTestPhase::Upload => "upload",
+                        PeerSpeedTestPhase::Download => "download",
+                    }
+                    .into();
+                }
+                encode(&TerminalMeasurement {
+                    event: "result",
+                    reply,
+                    confirmed,
+                    diagnostics,
+                })
+            }
             Err(error) => encode(&MeasurementEvent::<R>::Error {
                 status: error.into_response().status().as_u16(),
             }),
@@ -518,6 +574,40 @@ mod progress_tests {
             } else {
                 assert_eq!(json, json!({"outcome":"timed-out"}));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn moon_path_diagnostics_are_request_local_in_json_and_final_stream_event() {
+        for headers in [streaming(), HeaderMap::new()] {
+            let response = respond_with_diagnostics(&headers, |_| async {
+                Ok((
+                    PeerMeasurementReply::Unavailable,
+                    None,
+                    Some(MoonMeasurementDiagnostics {
+                        stage: "verify-endpoint".into(),
+                        reason: "no-direct-path".into(),
+                        ..MoonMeasurementDiagnostics::default()
+                    }),
+                ))
+            })
+            .await
+            .ok()
+            .unwrap();
+            let body = axum::body::to_bytes(response.into_body(), 8192)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let reply = if headers.contains_key(header::ACCEPT) {
+                assert_eq!(json["event"], "result");
+                &json["reply"]
+            } else {
+                &json
+            };
+            assert_eq!(reply["outcome"], "unavailable");
+            assert_eq!(json["diagnostics"]["reason"], "no-direct-path");
+            assert_eq!(json["diagnostics"]["selectedPath"], serde_json::Value::Null);
+            assert!(reply.get("report").is_none());
         }
     }
 

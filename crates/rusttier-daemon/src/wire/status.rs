@@ -29,6 +29,8 @@ pub(super) struct PublishedTransport {
 
 #[derive(Clone)]
 pub struct TransportStatus {
+    #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
+    pub(super) bindings: std::sync::Weak<std::sync::RwLock<super::datagram::SocketTable>>,
     pub(super) relay: SharedRelay,
     pub traffic: Arc<Traffic>,
     pub(super) published: watch::Receiver<PublishedTransport>,
@@ -94,6 +96,8 @@ impl TransportStatus {
             ..RelaySettings::default()
         };
         Self {
+            #[cfg(all(feature = "moon-endpoints", feature = "peer-speed-test"))]
+            bindings: std::sync::Weak::new(),
             relay: Arc::new(RwLock::new(relay::Relay::start(
                 relay,
                 mpsc::channel(1).0,
