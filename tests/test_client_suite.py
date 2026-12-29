@@ -51,6 +51,8 @@ class InteropShardsTest(unittest.TestCase):
             self.assertEqual(result, 1)
             self.assertIn("[bad]", output.getvalue())
             self.assertIn("finished", (logs / "ok.log").read_text())
+            self.assertEqual((logs / "failed" / "bad.log").read_text(), (logs / "bad.log").read_text())
+            self.assertFalse((logs / "failed" / "ok.log").exists())
             summary = (logs / "summary.tsv").read_text().splitlines()
             self.assertCountEqual([line.split("\t")[:2] for line in summary[1:]], [["ok", "0"], ["bad", "9"]])
 

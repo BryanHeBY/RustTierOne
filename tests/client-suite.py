@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
 from pathlib import Path
 import shlex
+from shutil import copyfile
 import subprocess
 import sys
 import tempfile
@@ -218,6 +219,9 @@ def run_checks(setup, checks, logs, env, jobs):
                 path = logs / f"{name}.log"
                 print(f"See {path}", flush=True)
                 if env.get("GITHUB_ACTIONS") == "true":
+                    failed = logs / "failed"
+                    failed.mkdir(exist_ok=True)
+                    copyfile(path, failed / path.name)
                     with path.open("rb") as output:
                         output.seek(max(0, path.stat().st_size - 4096))
                         for line in output.read().decode(errors="replace").splitlines()[-20:]:

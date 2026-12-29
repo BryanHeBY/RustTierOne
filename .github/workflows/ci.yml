@@ -272,12 +272,14 @@ jobs:
       - name: Run the Linux client acceptance matrix
         if: matrix.suite != 'protocols'
         run: bash tests/linux-interop-shard.sh '${{ matrix.suite }}/3' 3
-      - name: Save per-case timings and exit codes
+      - name: Save per-case timings, exit codes, and failed logs
         if: always() && matrix.suite != 'protocols'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: linux-interop-summary-${{ matrix.suite }}
-          path: target/client-suite/run-*/summary.tsv
+          path: |
+            target/client-suite/run-*/summary.tsv
+            target/client-suite/run-*/failed/*.log
           if-no-files-found: error
       - name: Verify identity migration with Vault fixtures and an isolated OpenBao server
         if: matrix.suite == 'protocols'
