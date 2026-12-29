@@ -22,6 +22,15 @@ Selection is automatic by default. Open an endpoint and choose **Prefer this end
 
 Android installs the selected networks’ addresses and routes together and forwards by longest destination prefix. If two networks claim the same non-default prefix or local address, the lower network ID takes precedence and the other reports a conflict. The first eligible network by ID owns the default routes and can supply VPN-wide controller DNS.
 
+## Install
+
+Choose ARM64 or x86_64 in [GitHub Releases](https://github.com/BryanHeBY/RustTierOne/releases) and verify the files against `SHA256SUMS`. The APK filename uses `arm64` for the Android ABI `arm64-v8a`.
+
+- **Standard APK.** Install the file ending in `-release.apk` and grant Android VPN permission when enabling your first network. The app supports Android 7.0 (API 24) and later.
+- **KernelSU.** Install the `-ksu-release.apk` on the device and the matching `-kernelsu.zip` in KernelSU Manager. Reboot so the module can start the daemon. If the app was uninstalled and reinstalled, use the module's **Action** to refresh its allowed UID. [KernelSU module guide](../packaging/android-kernelsu/README.md)
+
+To retain the saved identity and networks on upgrade, install the new APK over the existing app with the same package ID and signing certificate. Update the KSU APK and its daemon module together.
+
 ## Build
 
 Install Java 17, the Android SDK for API 36, and Android NDK 28.2.13676358 or compatible. Set `ANDROID_HOME` and `ANDROID_NDK_HOME` to their installed paths. The Rust native build targets Android API 24.

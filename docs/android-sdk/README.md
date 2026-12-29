@@ -8,6 +8,8 @@ Verify the download against the release's `SHA256SUMS`, extract it into
 `vendor/rusttier`, then run `sha256sum -c SHA256SUMS` inside that directory.
 `manifest.json` records the source commit, version, ABI and JNI digest.
 
+The AAR baseline is API 24. Hosted sessions need API 33 or later and VPN consent. Apps that embed the [Android ARM64 C SDK](../embedding.md#android-arm64-c-runtime) can target API 24.
+
 ## Add the local Maven repository
 
 In `settings.gradle.kts`, add the following to `dependencyResolutionManagement.repositories`.
@@ -143,8 +145,7 @@ and reject its truncated copy before VPN consent. On an isolated matching
 device, grant VPN permission to exercise a native call, a callback and session
 close. The samples submit an empty profile list and create no tunnel or traffic.
 
-The AAR baseline is API 24. `RustTierHostedSession.open` requires API 33 or later
-and VPN consent. The host owns the TUN, its reader, route installation, socket
-protection and physical network selection. Run the blocking session on a worker
+The host owns the TUN, its reader, route installation, socket protection and
+physical network selection. Run the blocking session on a worker
 and close it when done. See `examples/common/HostedProbe.kt` for the minimal
 callback contract and the SDK sources for real packet I/O and lifecycle rules.

@@ -6,6 +6,8 @@ Peers lists discovered node IDs and display names. Names may be shared by severa
 
 A peer or Moon capability check sends only a handshake. The desktop app remembers a positive reply for up to one minute and other results for up to ten seconds. Changing network authorization invalidates affected results on refresh. Expiry alone sends no probes. Use **Check support** to retry.
 
+Use **Speed test** on a supported peer or on a specific Moon endpoint to measure latency, jitter, and throughput. A Moon endpoint test keeps the selected TCP or UDP endpoint for the measurement. Use **Settings → Respond to speed tests** to control whether your node accepts requests from eligible peers.
+
 Set the name your node reports from **Settings → Node display name**. Select a peer and choose **Set local alias** for a label visible only on this device. Clear an alias to use the peer's reported name again.
 
 **Network IP** shows the first known controller-certified address. An ellipsis indicates additional addresses. Select the address chip to see the full addresses and their network IDs. A blank entry means the client has no currently valid address credential for that peer.
@@ -33,4 +35,4 @@ Linux tray visibility depends on the desktop session's support for StatusNotifie
 
 ## Import ZeroTier settings
 
-If a recognizable ZeroTier installation is found, the app offers **Import from ZeroTier…**. You can also open it from **Settings → Migration** to review the source address, networks, and settings. A different target identity must be backed up before replacement. Windows can switch between services during the import. On Linux and macOS, stop both daemons before applying the preview.
+Settings shows the automatic **Import from ZeroTier…** offer if local ZeroTier data has a different node identity and RustTierOne has no saved networks. To review and start an import at any time, open **Settings → Migration**. The review lists the source identity, networks, and settings. The importer backs up a different target identity before replacing it. Windows can switch between services during the import. On Linux and macOS, stop both daemons before applying it.

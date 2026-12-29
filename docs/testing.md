@@ -18,6 +18,8 @@ All jobs treat Clippy warnings as errors for their platform's Rust targets. Wind
 
 ## Downloads and source revisions
 
+See the [release procedure](release.md) for the maintainer's tag, approval, and download checks.
+
 Choose a [workflow run](https://github.com/BryanHeBY/RustTierOne/actions/workflows/ci.yml) by commit and open **Artifacts**. For a [tagged release](https://github.com/BryanHeBY/RustTierOne/releases), match the tag to the workspace version and verify downloaded archives against `SHA256SUMS`. The release job checks the tag's commit against the source commit used to assemble the bundle. Each C SDK ZIP records `source_commit` and `c_abi` in `manifest.json`.
 
 | Target | Download from the workflow run | Included in a tagged release |

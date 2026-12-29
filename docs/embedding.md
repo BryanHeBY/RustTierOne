@@ -14,20 +14,23 @@ Use `NodeRuntime` with an async application that owns its sockets and storage. T
 
 ## Rust SDK archives
 
-Tagged GitHub releases include the Cargo source archives for `rusttier`,
-`rusttier-sys`, `rusttier-linux`, and `rusttier-macos`. CI packages them
-with Cargo and checks the source revision before they enter the release
-checksum list. The `rusttier-sys` archive bundles the pinned native core
-and its notices. Build it with the platform's C++ toolchain and libclang.
+Add [`rusttier` from crates.io](https://crates.io/crates/rusttier) to a host
+application. The `rusttier-sys` dependency bundles the pinned native core and
+its notices. Building requires the platform's C++ toolchain and libclang.
+
+```toml
+[dependencies]
+rusttier = "0.1.0"
+```
 
 Use `rusttier` for the node runtime on macOS and iOS. macOS hosts can
 add `rusttier-macos` for utun support. See the [Apple host guide](apple.md)
 for target and Xcode setup.
 
-Registry publication is a separate step. Publish `rusttier-sys` and
-`rusttier-linux` first, then `rusttier`, then `rusttier-macos`. Use the
-same source tag and wait for each dependency version to appear in the
-registry before publishing its dependents.
+Tagged GitHub releases include the published `.crate` archives for `rusttier`,
+`rusttier-sys`, `rusttier-linux`, and `rusttier-macos`. CI checks the
+archive contents against the tag and reuses existing versions from the
+registry. See the [release procedure](release.md) for publishing and checksums.
 
 ## C SDK
 

@@ -1,5 +1,7 @@
 # Apple SDK and macOS utun client
 
+Apple builds are available from source, with published Cargo crates for the SDK. Build the macOS development installer locally on Apple Silicon. [Release downloads](testing.md#downloads-and-source-revisions)
+
 Build on a Mac with Xcode and a Rust toolchain. Use `xcode-select` to select Xcode. If bindgen cannot locate libclang, set `LIBCLANG_PATH` to the `usr/lib` directory in Xcode's default toolchain.
 
 ```sh

@@ -2,6 +2,11 @@
 
 The MSI can configure automatic service startup and add a desktop shortcut. A normal installation keeps the Start menu entry. First launch offers current-user login startup for the tray and can detect an existing ZeroTier identity. To select manual service startup in an unattended fresh install, pass `RUSTTIERSERVICEAUTO=0`. To add the desktop shortcut, pass `RUSTTIERDESKTOPSHORTCUT=1`.
 
+## Install from a release
+
+Download the x64 MSI from [GitHub Releases](https://github.com/BryanHeBY/RustTierOne/releases). The `en-US` suffix selects English and `zh-CN` selects Simplified Chinese. Verify the file against `SHA256SUMS`, then run the MSI. For a service-only or unattended setup, see [Windows installer options](#windows-installer).
+
+## Build from source
 
 Build on Windows with Rust's `x86_64-pc-windows-msvc` toolchain, the Visual Studio C++ build tools, and LLVM's `libclang.dll`. Set `LIBCLANG_PATH` to its directory if bindgen cannot locate it. Extract the `amd64` DLL from the official [Wintun download](https://www.wintun.net/).
 
@@ -62,7 +67,7 @@ Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1001; StartTime=(Get-D
 
 ## Import from ZeroTier
 
-Choose **Import from ZeroTier** or **从 ZeroTier 导入** in the tray. The source defaults to `C:\ProgramData\ZeroTier\One` or the path in `ZEROTIER_HOME`. A one-time tray notification offers an import when the tray first detects a local ZeroTier state directory. The preview shows the source node address, saved networks, and whether a source service is running. A different target identity is backed up before replacement.
+Choose **Settings → Migration → Import from ZeroTier**. The source defaults to `C:\ProgramData\ZeroTier\One` or the path in `ZEROTIER_HOME`. Settings offers an import when it finds a different ZeroTier identity and RustTierOne has no saved networks. You can also open the importer manually. The summary shows the source node address, saved networks, and whether a source service is running. A different target identity is backed up before replacement.
 
 From an elevated PowerShell, use the same importer through the CLI.
 

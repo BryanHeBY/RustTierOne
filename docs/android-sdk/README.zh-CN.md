@@ -1,6 +1,10 @@
 # RustTier Android Kotlin SDK
 
+[English](README.md)
+
 ARM64 手机下载 `rusttier-one-android-sdk-arm64-v8a-v<版本>.zip`，x86_64 设备或模拟器下载 `rusttier-one-android-sdk-x86_64-v<版本>.zip`。每个 ZIP 都可独立使用。先用发布页的 `SHA256SUMS` 校验下载文件，解压至宿主项目的 `vendor/rusttier`，在解压目录执行 `sha256sum -c SHA256SUMS`。版本、源码提交、ABI 和 JNI 摘要见 `manifest.json`。
+
+AAR 最低支持 API 24，Hosted 会话需要 API 33 及以上版本和 VPN 授权。使用 [Android ARM64 C SDK](../embedding.md#android-arm64-c-runtime) 的应用可面向 API 24。
 
 ## 接入本地 Maven 仓库
 
@@ -68,4 +72,4 @@ gradle -p examples :minimal-host:assembleRelease :compose-host:assembleRelease
 
 两个示例均启用 R8 并使用本机调试签名。示例先检查测试 Moon 并拒绝截断的副本。在架构匹配的隔离设备上授予 VPN 权限后，示例会打开会话、提交空配置列表、验证 JNI 回调并关闭会话，不建隧道也不发送网络流量。
 
-AAR 最低支持 API 24。`RustTierHostedSession.open` 需要 API 33 及以上版本和 VPN 授权。宿主管理 TUN、读包器、路由安装、套接字保护和物理网络选择。阻塞式会话应在工作线程执行，使用完毕后关闭。最小回调示例见 `examples/common/HostedProbe.kt`，实际收发包和生命周期约定见 SDK 源码。
+宿主管理 TUN、读包器、路由安装、套接字保护和物理网络选择。阻塞式会话应在工作线程执行，使用完毕后关闭。最小回调示例见 `examples/common/HostedProbe.kt`，实际收发包和生命周期约定见 SDK 源码。
