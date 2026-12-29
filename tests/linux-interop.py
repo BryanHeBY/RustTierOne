@@ -3988,6 +3988,19 @@ def test_cli_compat(rust, stock, stock_cli, network, ports, info, moon_id):
     print("Address selectors and both setting forms worked against Rust and stock daemons", flush=True)
 
 
+def tcp_listener_refused(host, port):
+    """Require a refusal of a fresh connection, independently of HTTP."""
+    try:
+        with socket.create_connection((host, int(port)), timeout=1):
+            return False
+    except ConnectionRefusedError:
+        return True
+    except (ConnectionResetError, TimeoutError):
+        # A queued connection can reset during withdrawal. A timeout also
+        # leaves the listener's state unknown. Wait for an explicit refusal.
+        return False
+
+
 def local_http(node, method, path, body=None, token="authtoken.secret", carrier="header", response_header="Content-Type",
                *, host="127.0.0.1", source_prefix=None, extra_headers=None):
     script = """
@@ -4016,9 +4029,14 @@ except ConnectionRefusedError:
     print(json.dumps([None, None, ""]))
 """
     prefix = node.prefix if source_prefix is None else source_prefix
-    result = run(*prefix, sys.executable, "-c", script, node.home, host, PORT, method, path,
-                 json.dumps(body) if body is not None else "", token or "", carrier, response_header,
-                 json.dumps(extra_headers or {}))
+    try:
+        result = run(*prefix, sys.executable, "-c", script, node.home, host, PORT, method, path,
+                     json.dumps(body) if body is not None else "", token or "", carrier, response_header,
+                     json.dumps(extra_headers or {}))
+    except subprocess.CalledProcessError as error:
+        diagnostic = (error.stderr or "").strip().splitlines()
+        detail = diagnostic[-1] if diagnostic else f"exit status {error.returncode}"
+        raise RuntimeError(f"{node.label} {method} {path} at {host}:{PORT}: {detail}") from None
     return json.loads(result.stdout)
 
 
@@ -5016,18 +5034,16 @@ with socket.socket(socket.AF_INET6 if ':' in address else socket.AF_INET, socket
             )[0] == 200)
             if update_sources(node, [alternate_source]) != 200:
                 raise RuntimeError("rusttier-one rejected removing just one remote address family")
-            until("removed address family's remote listener closed", lambda: local_http(
-                node, "GET", "/status", host=address, source_prefix=(),
-            )[0] is None)
+            until(f"remote management at {address}:{PORT} to refuse a new connection",
+                  lambda: tcp_listener_refused(address, PORT))
             if status() != 401 or connection.sock is not original:
                 raise RuntimeError("closing the listener failed to deny a request on its original connection")
             if local_http(node, "GET", "/status", host=alternate_target, source_prefix=())[0] != 200:
                 raise RuntimeError("the other remote address family was affected by the listener change")
             if update_sources(node, None) != 200:
                 raise RuntimeError("rusttier-one did not accept null to restore loopback-only access")
-            until("remaining remote management listener closed", lambda: local_http(
-                node, "GET", "/status", host=alternate_target, source_prefix=(),
-            )[0] is None)
+            until(f"remote management at {alternate_target}:{PORT} to refuse a new connection",
+                  lambda: tcp_listener_refused(alternate_target, PORT))
         for loopback in ("127.0.0.1", "::1"):
             if local_http(node, "GET", "/status", host=loopback)[0] != 200:
                 raise RuntimeError(f"restoring loopback management lost {loopback}")

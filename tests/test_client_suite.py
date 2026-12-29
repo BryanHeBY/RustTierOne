@@ -5,13 +5,16 @@ from io import StringIO
 import os
 from pathlib import Path
 import runpy
+import socket
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 suite = runpy.run_path(str(Path(__file__).with_name("client-suite.py")))
+interop = runpy.run_path(str(Path(__file__).with_name("linux-interop.py")))
 
 
 class InteropShardsTest(unittest.TestCase):
@@ -80,3 +83,19 @@ class IsolatedRustChecksTest(unittest.TestCase):
                 stub = f"echo 'test result: ok. {count} passed; 0 failed'; exit {status}"
                 result = subprocess.run([*runner, "sh", "-c", stub], stdout=subprocess.PIPE)
                 self.assertEqual(result.returncode == 0, expected)
+
+
+class ManagementListenerProbeTest(unittest.TestCase):
+    def test_only_a_refused_connection_confirms_listener_withdrawal(self):
+        probe = interop["tcp_listener_refused"]
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            address = listener.getsockname()
+            self.assertTrue(probe(*address))
+            listener.listen()
+            self.assertFalse(probe(*address))
+
+        with mock.patch.object(socket, "create_connection", side_effect=ConnectionResetError):
+            self.assertFalse(probe(*address))
+        with mock.patch.object(socket, "create_connection", side_effect=TimeoutError):
+            self.assertFalse(probe(*address))
