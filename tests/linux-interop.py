@@ -4161,8 +4161,12 @@ def test_daemon_lifecycle(args, cleanup, rust, stock):
     if (metadata(rust, "pid") is not None or metadata(rust, "port") is not None
             or any((rust.home / name).exists() for name in (ZEROTIER_PID_FILE, ZEROTIER_PORT_FILE))):
         raise RuntimeError("a failed startup published PID or port metadata")
-    if stock_stop(signal.SIGQUIT) != 0 or metadata(stock, "pid") is not None:
-        raise RuntimeError("the original daemon did not remove its PID on shutdown")
+    # The stock process is a fixture for live migration and CLI checks.
+    # ZeroTier 1.16.2 can skip joining a stopped HTTP thread in its destructor,
+    # aborting before PID cleanup. RustTier's graceful shutdown is tested below.
+    stock_status = stock_stop(signal.SIGKILL)
+    if stock_status != -signal.SIGKILL:
+        raise RuntimeError(f"stock migration fixture exited unexpectedly: {stock_status}")
     config.write_text(json.dumps({"settings": {
         "allowSecondaryPort": False, "portMappingEnabled": False, "allowTcpFallbackRelay": False,
     }}))
