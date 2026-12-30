@@ -194,6 +194,17 @@ pub(crate) struct ReadySocket {
 }
 impl ReadySocket {
     pub(crate) fn bind(path: &Path) -> io::Result<Self> {
+        #[cfg(target_os = "android")]
+        return Self::bind_with_labels(path, check_socket_label, label_socket);
+        #[cfg(not(target_os = "android"))]
+        Self::bind_with_labels(path, |_| Ok(()), |_| Ok(()))
+    }
+
+    fn bind_with_labels(
+        path: &Path,
+        check_parent_label: impl FnOnce(&Path) -> io::Result<()>,
+        apply_socket_label: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<Self> {
         let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
         private_dir(parent)?;
         match fs::symlink_metadata(path) {
@@ -201,8 +212,7 @@ impl ReadySocket {
             Ok(_) => return Err(io::ErrorKind::AddrInUse.into()),
             Err(e) => return Err(e),
         }
-        #[cfg(target_os = "android")]
-        check_socket_label(parent)?;
+        check_parent_label(parent)?;
         let listener = UnixListener::bind(path)?;
         let md = fs::symlink_metadata(path)?;
         let mut owned = Self {
@@ -212,8 +222,7 @@ impl ReadySocket {
             task: None,
         };
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-        #[cfg(target_os = "android")]
-        label_socket(path)?;
+        apply_socket_label(path)?;
         let actual = fs::symlink_metadata(path)?;
         if !actual.file_type().is_socket()
             || actual.ino() != owned.inode
@@ -384,13 +393,72 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let p = dir.path().canonicalize().unwrap().join("ready.sock");
-        let ready = ReadySocket::bind(&p).unwrap();
+        // Bionic SDK tests also run under a regular Linux chroot/QEMU, not
+        // under Android KSU SELinux. Exercise the same lifecycle with explicit
+        // fixture label operations; the production Android entry always uses
+        // real xattr inspection and relabeling.
+        let ready = ReadySocket::bind_with_labels(
+            &p,
+            |parent| {
+                assert_eq!(parent, p.parent().unwrap());
+                assert!(!p.exists(), "parent checked before publication");
+                Ok(())
+            },
+            |socket| {
+                assert_eq!(socket, p);
+                assert_eq!(fs::symlink_metadata(socket)?.mode() & 0o777, 0o600);
+                Ok(())
+            },
+        )
+        .unwrap();
         assert_eq!(fs::symlink_metadata(&p).unwrap().mode() & 0o777, 0o600);
-        assert!(ReadySocket::bind(&p).is_err());
+        assert!(ReadySocket::bind_with_labels(&p, |_| Ok(()), |_| Ok(())).is_err());
         tokio::net::UnixStream::connect(&p).await.unwrap();
         fs::remove_file(&p).unwrap();
         fs::write(&p, b"replacement").unwrap();
         drop(ready);
         assert_eq!(fs::read(&p).unwrap(), b"replacement");
+    }
+
+    #[tokio::test]
+    async fn ready_socket_label_errors_fail_closed_and_remove_only_owned_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let p = dir.path().canonicalize().unwrap().join("ready.sock");
+        assert!(
+            ReadySocket::bind_with_labels(
+                &p,
+                |_| Err(io::ErrorKind::PermissionDenied.into()),
+                |_| panic!("must not label after rejecting parent"),
+            )
+            .is_err()
+        );
+        assert!(!p.exists());
+        assert!(
+            ReadySocket::bind_with_labels(
+                &p,
+                |_| Ok(()),
+                |socket| {
+                    assert_eq!(fs::symlink_metadata(socket)?.mode() & 0o777, 0o600);
+                    Err(io::ErrorKind::PermissionDenied.into())
+                },
+            )
+            .is_err()
+        );
+        assert!(!p.exists(), "failed label removes the exact owned socket");
+    }
+
+    #[cfg(target_os = "android")]
+    #[tokio::test]
+    async fn android_ready_socket_rejects_unlabeled_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let p = dir.path().canonicalize().unwrap().join("ready.sock");
+        assert!(
+            check_socket_label(p.parent().unwrap()).is_err(),
+            "ordinary test tempdir must not claim RT custom SELinux type"
+        );
+        assert!(ReadySocket::bind(&p).is_err());
+        assert!(!p.exists(), "real Android entry refuses publication");
     }
 }
