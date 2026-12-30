@@ -25,6 +25,10 @@ for name in launch-daemon rusttier-one common.sh du-common.sh; do
 done
 MODDIR=/data/adb/modules/rusttier-one-du-substrate
 STATE_DIR=/data/local/rusttier-one
+STATE_RECORD="$STATE_DIR.du-provisioned"
+CONF_FILE="$STATE_DIR/ksu.conf"
+LEGACY_STATE_DIR=/data/adb/rusttier-one
+SUPERVISOR_PID_FILE="$STATE_DIR/ksu-supervisor.pid"
 . "$BIN/common.sh"
 . "$BIN/du-common.sh"
 strict_rt_config && strict_prepare_socket_dirs || exit 1

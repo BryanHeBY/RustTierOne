@@ -1,10 +1,144 @@
 //! Optional fail-closed foreground ownership for a DroidUnit-managed RT node.
 //! No use by the normal standalone KSU distribution.
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use tokio::net::UnixListener;
+
+const FRESH_MARKER: &str = "droidunit.fresh";
+const FRESH_CONTENT: &[u8] = b"rusttier-one-du-fresh-v1\n";
+const STATE_RECORD_CONTENT: &[u8] = b"rusttier-one-du-state-v1\n";
+fn state_record(home: &Path) -> io::Result<PathBuf> {
+    let mut name = home
+        .file_name()
+        .ok_or(io::ErrorKind::InvalidInput)?
+        .to_os_string();
+    name.push(".du-provisioned");
+    Ok(home.with_file_name(name))
+}
+fn verify_state_record(home: &Path) -> io::Result<()> {
+    let path = state_record(home)?;
+    let mut record = private_file(&path)?;
+    let mut value = Vec::new();
+    (&mut record).take(128).read_to_end(&mut value)?;
+    if value != STATE_RECORD_CONTENT {
+        return Err(io::Error::other("invalid DU state provisioning record"));
+    }
+    record.sync_all()?;
+    File::open(path.parent().expect("state record parent"))?.sync_all()
+}
+
+/// A native boot provider may issue this one-time permission only for an
+/// atomically new private state directory. Existing/partial states never get it.
+pub(crate) struct FreshPermit {
+    path: PathBuf,
+    file: File,
+}
+
+fn private_file(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)?;
+    let md = file.metadata()?;
+    if !md.is_file()
+        || md.uid() != unsafe { libc::geteuid() }
+        || md.gid() != unsafe { libc::getegid() }
+        || md.mode() & 0o777 != 0o600
+        || md.nlink() != 1
+    {
+        return Err(io::Error::other("unsafe DU private state file"));
+    }
+    Ok(file)
+}
+fn exact_fresh_entries(home: &Path) -> io::Result<()> {
+    let mut actual = std::collections::BTreeSet::new();
+    for entry in fs::read_dir(home)? {
+        let name = entry?.file_name();
+        actual.insert(
+            name.into_string()
+                .map_err(|_| io::Error::other("invalid fresh state filename"))?,
+        );
+    }
+    let expected =
+        std::collections::BTreeSet::from(["ksu.conf".to_owned(), FRESH_MARKER.to_owned()]);
+    if actual != expected {
+        return Err(io::Error::other("fresh RT state is not pristine"));
+    }
+    Ok(())
+}
+impl FreshPermit {
+    pub(crate) fn classify(home: &Path) -> io::Result<Option<Self>> {
+        private_dir(home)?;
+        verify_state_record(home)?;
+        let _ = private_file(&home.join("ksu.conf"))?;
+        match fs::symlink_metadata(home.join("droidunit.generation")) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Ok(_) => {
+                return Err(io::Error::other(
+                    "dirty DU generation; manual recovery required",
+                ));
+            }
+            Err(e) => return Err(e),
+        }
+        let path = home.join(FRESH_MARKER);
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                for name in ["identity.secret", "identity.public"] {
+                    if private_file(&home.join(name))?.metadata()?.len() == 0 {
+                        return Err(io::Error::other("partial RT identity refused"));
+                    }
+                }
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+            Ok(_) => {}
+        }
+        exact_fresh_entries(home)?;
+        let mut file = private_file(&path)?;
+        let mut value = Vec::new();
+        (&mut file).take(128).read_to_end(&mut value)?;
+        if value != FRESH_CONTENT {
+            return Err(io::Error::other("invalid one-time DU provisioning marker"));
+        }
+        Ok(Some(Self { path, file }))
+    }
+    pub(crate) fn consume(self, newly_opened: bool) -> io::Result<()> {
+        if !newly_opened {
+            return Err(io::Error::other("fresh state unexpectedly already locked"));
+        }
+        let parent = self.path.parent().expect("fresh parent");
+        // Generation guard is created before this consume, update expected set
+        // via explicit check of all three expected files plus owned generation.
+        let expected = std::collections::BTreeSet::from([
+            "ksu.conf".to_owned(),
+            FRESH_MARKER.to_owned(),
+            ".rusttier.lock".to_owned(),
+            "droidunit.generation".to_owned(),
+        ]);
+        let actual: std::collections::BTreeSet<_> = fs::read_dir(parent)?
+            .map(|entry| {
+                entry.and_then(|entry| {
+                    entry
+                        .file_name()
+                        .into_string()
+                        .map_err(|_| io::Error::other("invalid fresh filename"))
+                })
+            })
+            .collect::<io::Result<_>>()?;
+        if actual != expected {
+            return Err(io::Error::other("fresh RT state changed while claiming"));
+        }
+        let original = self.file.metadata()?;
+        let current = private_file(&self.path)?.metadata()?;
+        if original.dev() != current.dev() || original.ino() != current.ino() {
+            return Err(io::Error::other("fresh permit replaced"));
+        }
+        fs::remove_file(&self.path)?;
+        File::open(parent)?.sync_all()
+    }
+}
 
 pub(crate) struct Generation {
     path: PathBuf,
@@ -163,6 +297,76 @@ pub(crate) fn label_socket(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn fixture_private_file(path: &Path, bytes: &[u8]) {
+        fs::write(path, bytes).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    #[tokio::test]
+    async fn fresh_permit_is_one_time_and_partial_identity_never_replaced() {
+        use rusttier::{DirectoryStateStore, StateKey, StateStore};
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let home = dir.path().canonicalize().unwrap().join("state");
+        fs::create_dir(&home).unwrap();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+        fixture_private_file(&home.join("ksu.conf"), b"default");
+        assert!(
+            FreshPermit::classify(&home).is_err(),
+            "missing external provisioning record"
+        );
+        fixture_private_file(&state_record(&home).unwrap(), STATE_RECORD_CONTENT);
+        assert!(
+            FreshPermit::classify(&home).is_err(),
+            "missing state has no permit"
+        );
+        fixture_private_file(&home.join(FRESH_MARKER), FRESH_CONTENT);
+        fixture_private_file(&home.join("foreign"), b"unexpected");
+        assert!(
+            FreshPermit::classify(&home).is_err(),
+            "non-pristine state rejected"
+        );
+        fs::remove_file(home.join("foreign")).unwrap();
+        let permit = FreshPermit::classify(&home).unwrap().unwrap();
+        let (mut store, newly_opened) =
+            DirectoryStateStore::open_with_initialization_status(&home).unwrap();
+        let generation = Generation::acquire(&home).unwrap();
+        permit.consume(newly_opened).unwrap();
+        assert!(!home.join(FRESH_MARKER).exists());
+        assert!(
+            FreshPermit::classify(&home).is_err(),
+            "dirty generation blocks an incomplete first startup"
+        );
+        crate::vault::initialize_du_identity(&mut store)
+            .await
+            .unwrap();
+        let secret =
+            zeroize::Zeroizing::new(store.load(StateKey::IdentitySecret).unwrap().unwrap());
+        let public = store.load(StateKey::IdentityPublic).unwrap().unwrap();
+        assert!(
+            crate::vault::initialize_du_identity(&mut store)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            store.load(StateKey::IdentitySecret).unwrap().unwrap(),
+            *secret
+        );
+        generation.complete().unwrap();
+        assert!(FreshPermit::classify(&home).unwrap().is_none());
+        store
+            .save(StateKey::IdentityPublic, Some(b"corrupt"))
+            .unwrap();
+        assert!(crate::vault::validate_du_identity(&mut store).is_err());
+        assert_eq!(
+            store.load(StateKey::IdentitySecret).unwrap().unwrap(),
+            *secret
+        );
+        store.save(StateKey::IdentityPublic, Some(&public)).unwrap();
+        crate::vault::validate_du_identity(&mut store).unwrap();
+        store.save(StateKey::IdentityPublic, None).unwrap();
+        assert!(FreshPermit::classify(&home).is_err());
+    }
+
     #[test]
     fn generation_abnormal_exit_refuses_replacement_and_clean_removes() {
         let dir = tempfile::tempdir().unwrap();

@@ -26,6 +26,43 @@ use local::{
 pub use local::{IdentityData, SessionStore, allow_initial_identity, require_local_identity};
 pub use settings::{Settings, merge_token, redact, validate};
 
+/// DU first-node provisioning occurs under the existing DirectoryStateStore
+/// lock after consuming the one-time pristine-state permit and creating the
+/// durable generation marker. No replacement of any existing identity.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) async fn initialize_du_identity(disk: &mut DirectoryStateStore) -> io::Result<()> {
+    for key in [StateKey::IdentitySecret, StateKey::IdentityPublic] {
+        if disk.load_prefix(key, 1)?.is_some() {
+            return Err(io::Error::other("DU refuses to replace existing identity"));
+        }
+    }
+    let identity = IdentityData::generate().await?;
+    // If either durable write fails, dirty generation remains and the next DU
+    // startup is refused. Do not silently fill in a partial identity.
+    disk.save(StateKey::IdentitySecret, Some(identity.secret.as_bytes()))?;
+    disk.save(StateKey::IdentityPublic, Some(identity.public.as_bytes()))?;
+    validate_du_identity(disk)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn validate_du_identity(disk: &mut DirectoryStateStore) -> io::Result<()> {
+    let secret = Zeroizing::new(
+        disk.load_prefix(StateKey::IdentitySecret, MAX_LOCAL_IDENTITY_LEN + 1)?
+            .ok_or_else(|| io::Error::other("DU private identity missing"))?,
+    );
+    let public = disk
+        .load_prefix(StateKey::IdentityPublic, MAX_LOCAL_IDENTITY_LEN + 1)?
+        .ok_or_else(|| io::Error::other("DU public identity missing"))?;
+    if secret.len() > MAX_LOCAL_IDENTITY_LEN || public.len() > MAX_LOCAL_IDENTITY_LEN {
+        return Err(io::Error::other("DU identity exceeds limit"));
+    }
+    let identity = IdentityData::parse(&secret)?;
+    if identity.public.as_bytes() != public.as_slice() {
+        return Err(io::Error::other("DU saved identities disagree"));
+    }
+    Ok(())
+}
+
 pub struct Vault {
     client: Client,
     endpoint: Url,

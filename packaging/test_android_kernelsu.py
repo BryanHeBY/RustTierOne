@@ -802,7 +802,7 @@ class AndroidDroidUnitPackagingTests(TestCase):
             subprocess.run(["bash", str(MODULE_DIR / "build.sh"), "0.1.0", str(binary), str(standalone)], check=True, stdout=subprocess.DEVNULL)
             normal = standalone / "rusttier-one-v0.1.0-android-arm64-kernelsu.zip"
             out = root / "du"
-            args = [sys.executable, str(MODULE_DIR / "du/build_split.py"), "--standalone", str(normal), "--out", str(out), "--version-code", "101", "--key-id", "fixture-rt-ci", "--fixture-key"]
+            args = [sys.executable, str(MODULE_DIR / "du/build_split.py"), "--standalone", str(normal), "--out", str(out), "--version-code", "102", "--key-id", "fixture-rt-ci", "--fixture-key"]
             subprocess.run(args, check=True, stdout=subprocess.DEVNULL)
             with ZipFile(out / "rusttier-one-v0.1.0-android-arm64-du-substrate.zip") as z:
                 self.assertNotIn("bin/rusttier-one", z.namelist())
@@ -810,7 +810,7 @@ class AndroidDroidUnitPackagingTests(TestCase):
                 self.assertIn(b"id=rusttier-one-du-substrate\n", z.read("module.prop"))
                 self.assertEqual(z.read("sepolicy.rule"), (MODULE_DIR / "sepolicy.rule").read_bytes())
                 self.assertNotIn(b"stop_daemon", z.read("uninstall.sh"))
-            archive=out / "rusttier-one-du-0.1.0+du.2-arm64.du.tar.gz"
+            archive=out / "rusttier-one-du-0.1.0+du.3-arm64.du.tar.gz"
             with tarfile.open(archive, "r:gz") as t:
                 manifest=json.load(t.extractfile("manifest.json"))
                 self.assertEqual(t.extractfile("payload/bin/rusttier-one").read(), binary.read_bytes())
@@ -819,7 +819,7 @@ class AndroidDroidUnitPackagingTests(TestCase):
                 self.assertTrue(manifest["services"][0]["autostart"])
                 self.assertTrue(manifest["services"][0]["require_graceful_stop"])
                 self.assertTrue(manifest["services"][0]["inherit_android_runtime"])
-                self.assertEqual(manifest["requires_ksu"], [{"id":"rusttier-one-du-substrate","min_version_code":101}])
+                self.assertEqual(manifest["requires_ksu"], [{"id":"rusttier-one-du-substrate","min_version_code":102}])
                 self.assertTrue(json.load(t.extractfile("payload/claim.json"))["fixture_only"])
                 self.assertNotIn(b"package resolve-executable",t.extractfile("payload/bin/launch-daemon").read())
             self.assertFalse(list(out.glob("*.pem")))

@@ -10,8 +10,8 @@ Same source, two distributions:
 
 | Component | Standalone KSU ZIP | Hybrid KSU thin ZIP + signed DU TAR |
 |---|---|---|
-| Native module | `rusttier-one`, skip_mount, existing sepolicy | `rusttier-one-du-substrate`, distinct native ID, duManaged=1, skip_mount, same policy; old `rusttier-one` remains installed and disabled |
-| Boot substrate | legacy state migration, state/config permissions, package UID and labelled socket parent | Strict validated existing substrate (no state migration), actual TUN open/close and current-boot attestation |
+| Native module | `rusttier-one`, skip_mount, existing sepolicy | `rusttier-one-du-substrate`, distinct native ID, duManaged=1, skip_mount, same policy; old `rusttier-one` optional; if present must be disabled |
+| Boot substrate | legacy state migration, state/config permissions, package UID and labelled socket parent | Strict validated substrate, one-time fresh native provisioning only for absent state, actual TUN open/close and current-boot attestation |
 | Foreground process | legacy KSU service.sh supervisor | exact signed DU payload, `rusttier-one -U -D /data/local/rusttier-one`, never `-d` |
 | Root CLI | existing multicall `rusttier-cli` wrapper | wrapper resolves authenticated active DU executable only outside transactions; process launch uses revision-local binary directly |
 | State | `/data/local/rusttier-one` | exactly same directory, no copy/reset/key rotation on migration |
@@ -27,19 +27,23 @@ administrative connectivity, never the RT path being replaced.
 
 ## Exclusive fallback ownership
 
-The old full native module stays installed at `/data/adb/modules/rusttier-one`.
-Do not install a thin ZIP with that same ID: it would replace the full module
-and eliminate the convenient KSU toggle fallback. The new thin module lives
-at `/data/adb/modules/rusttier-one-du-substrate`. Its boot marker is
-`/data/local/droidunit/ksu-readiness/rusttier-one-du-substrate.json`, and the
-signed DU manifest depends on that distinct ID. The old full ZIP and native
-wrapper remain untouched; the new wrapper is under the new substrate `bin/`.
+The old full native module at `/data/adb/modules/rusttier-one` is **optional**.
+New users can install the independent thin KSU module + signed DU directly,
+without installing old standalone first. Existing users may retain the old full
+module disabled as an optional convenient KSU toggle fallback, or remove it
+while RT is stopped and after preserving the exact ZIP and state. Never install
+thin with same ID. The new thin lives at `/data/adb/modules/rusttier-one-du-substrate`;
+its boot marker is `/data/local/droidunit/ksu-readiness/rusttier-one-du-substrate.json`.
+The signed DU manifest depends only on that distinct thin ID. The old full ZIP
+and native wrapper remain untouched if retained; new wrapper is under the new
+substrate `bin/`.
 
-Both boot provider and signed revision-local launcher require the retained old
-full module (correct ID, root-owned regular module.prop and executable daemon),
-explicit old `disable` marker, no old remove/update/pending staging or new
-pending staging, no actual legacy daemon, no live identified legacy supervisor,
-and no dirty DU generation or stale endpoint. They never toggle either module,
+Both boot provider and signed launcher allow genuine old-module absence, but if
+old exists require complete full native (correct ID, root-owned regular module.prop
+and executable daemon) and explicit old `disable` marker. Old pending/remove/update
+or new pending staging refuse, even when old active path is absent. No actual
+legacy daemon or live identified legacy supervisor, no dirty DU generation or
+stale endpoint are required. They never toggle either module,
 remove a foreign endpoint, or signal a PID. The shared state directory lock
 provides another exclusive daemon guard. If old is re-enabled after a valid
 attestation, a later DU spawn still refuses. There is no safe automatic mutual
@@ -93,6 +97,40 @@ is not proof of actual current-boot substrate.
    compensate by starting a second RT if result is uncertain. Further audit
    TAP/route cleanup, shutdown task join outcomes and initial-error rollback.
 
+## Direct fresh installation and identity immutability
+
+Thin installer may stage with state absent and no old module; it never creates
+or rewrites RT state. Only native boot provider creates fresh mode0700 state
+if original state directory is **entirely absent**, legacy state absent, no old
+pending module or live owner, and current native ownership is exclusive. It
+writes a durable root-private sibling `/data/local/rusttier-one.du-provisioned`
+first, then private mode0600 default `ksu.conf` and one-time `droidunit.fresh`
+permit. A later absent state directory with the sibling record present is data
+loss, not a new installation; provider refuses recreating it. Existing validated
+state also gets the sibling record, so protection applies to migrated nodes.
+A partial preexisting directory, dirty generation, or older legacy state is
+never classified as fresh. Interrupted provisioning is explicit recovery, not
+an automatic second attempt.
+
+Native DU first start independently verifies and syncs the external record and
+the exact pristine two-file set,
+then acquires the existing `DirectoryStateStore` lock and durable generation
+marker, checks the expected files under that lock, consumes the precise permit
+inode and syncs the directory. Explicit first identity generation writes secret
+and public state through the existing private durable state-store API. Existing
+identity is never generated or silently repaired by DU: validates saved private
+and public match before starting. Failure after the permit is consumed retains
+its dirty generation, and partial/corrupt identity refuses subsequent starts.
+No key content is printed or copied. An absent fresh permit with missing key is
+not permission to initialize. This behavior is DU-only; standalone native mode
+retains its existing explicit identity initialization semantics.
+
+Direct installation: stage thin102, reboot and verify actual substrate marker,
+install signed du.3 and manually start it. On first successful Ready, verify
+real node identity is created, management socket/auth, peer networking and
+coexistence, then explicitly enable its package boot intent. No old native
+module is required.
+
 ## Native attestation and package contract
 
 Before constructing marker, verify real active native module, exact module.prop
@@ -122,10 +160,10 @@ Build the actual normal Bionic daemon using the existing native cross-build
     bash packaging/android-kernelsu/build.sh 0.1.0 <BIONIC_ELF> <standalone-dir> arm64-v8a
     python3 packaging/android-kernelsu/du/build_split.py \
       --standalone <standalone-dir>/rusttier-one-v0.1.0-android-arm64-kernelsu.zip \
-      --out <fresh-output-dir> --abi arm64-v8a --version-code 101 \
+      --out <fresh-output-dir> --abi arm64-v8a --version-code 102 \
       --key-id fixture-rt --fixture-key
 
-Fixture native versionCode101 belongs to the distinct substrate ID; verify actual installed full module before any real migration. Candidate DU version `0.1.0+du.2` supersedes the same-ID fixture `+du.1` and is not compatible with that old thin ID. Formal
+Native versionCode102 on the distinct substrate ID; DU version `0.1.0+du.3` supersedes retained-old-required `+du.2`. Existing du.2 works with old module retained disabled; do not remove it before compatible102/du.3 migration. Formal
 DU output is deterministic gzip `.du.tar.gz`, never raw TAR/zstd release. The
 builder requires exact known standalone ZIP entries and source bytes, verifies
 ELF ABI/16 KiB alignment, preserves original SELinux policy, removes only native
@@ -152,6 +190,14 @@ Example isolated invocation (with root-approved isolated test host):
       rt-du-test python3 packaging/android-kernelsu/du/test_transition.py \
       --fixture-tar <fixture.du.tar.gz> --fixture-native-zip <thin.zip> \
       --host-rt <optimized Linux RT> --du-bin-dir <Linux DU binaries>
+
+Repeat the same command with `--fresh-no-standalone` to exercise native fresh
+provisioning, old-absent pending denial, partial/legacy state denial, one-time
+identity generation and restart preservation. Both modes hide the owned synthetic
+state directory while preserving its external record and assert the provider
+refuses recreating an identity. Existing-state mode tests actual
+old module absence after a clean stop and verifies DU continues with the same
+identity/config; no real device is touched.
 
 No actual Android SELinux/KSU provider behavior or real phone connectivity is
 proven by this local fixture. Not for live installation until device acceptance.
@@ -183,6 +229,17 @@ proven by this local fixture. Not for live installation until device acceptance.
   package, start manually, verify node identity, addresses, peers, traffic and
   other modules (MZ/DAK/LXC), then explicitly enable DU package boot intent.
   Existing state and credentials remain at the original private path throughout.
+- Removing old optional native after successful du.2: first USB strict clean
+  stop DU and disable package boot intent. Old native uninstall script may stop
+  stale PIDs and delete the shared app socket; never invoke it while DU runs.
+  Preserve exact old ZIP/state backup, stage thin102, request old native removal,
+  verify exclusive pending/boot flags and cold reboot. Confirm old is truly absent,
+  not simply marked remove, thin102 active with valid current-boot marker. If
+  provider was ordered before old removal and failed, verify absent old, no
+  pending or live manager via independent USB and rerun the actual native
+  service.sh attestation; do not fabricate its marker. Upgrade signed du.3,
+  leave boot intent disabled until verified exact identity/config and business
+  socket, network/coexistence. Only then explicitly enable DU boot intent.
 - Clean fallback: via the independent path or locally, stop DU service and
   confirm PID absent, clean generation removal and no business/readiness socket;
   disable DU boot intent. Disable the thin native module, enable the retained

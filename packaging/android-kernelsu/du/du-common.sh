@@ -13,16 +13,21 @@ require_absent() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
 require_fallback_disabled() {
     old=/data/adb/modules/rusttier-one
     pending=/data/adb/modules_update
-    [ -d "$old" ] && [ ! -L "$old" ] && [ "$(stat -c '%u' "$old")" = 0 ] || return 1
-    [ -f "$old/module.prop" ] && [ ! -L "$old/module.prop" ] &&
-        [ "$(stat -c '%u' "$old/module.prop")" = 0 ] || return 1
-    grep -qx 'id=rusttier-one' "$old/module.prop" || return 1
-    if grep -qx 'duManaged=1' "$old/module.prop"; then return 1; fi
-    [ -f "$old/bin/rusttier-one" ] && [ ! -L "$old/bin/rusttier-one" ] &&
-        [ -x "$old/bin/rusttier-one" ] && [ "$(stat -c '%u' "$old/bin/rusttier-one")" = 0 ] || return 1
-    [ -f "$old/disable" ] && [ ! -L "$old/disable" ] && [ "$(stat -c '%u' "$old/disable")" = 0 ] || return 1
-    require_absent "$old/remove" && require_absent "$old/update" &&
-        require_absent "$pending/rusttier-one" && require_absent "$pending/rusttier-one-du-substrate" || return 1
+    # Standalone is optional. If it exists (even an unexpected symlink), we
+    # require a complete, explicitly disabled module. Pending old install or
+    # removal never authorizes a managed spawn.
+    require_absent "$pending/rusttier-one" && require_absent "$pending/rusttier-one-du-substrate" || return 1
+    if ! require_absent "$old"; then
+        [ -d "$old" ] && [ ! -L "$old" ] && [ "$(stat -c '%u' "$old")" = 0 ] || return 1
+        [ -f "$old/module.prop" ] && [ ! -L "$old/module.prop" ] &&
+            [ "$(stat -c '%u' "$old/module.prop")" = 0 ] || return 1
+        grep -qx 'id=rusttier-one' "$old/module.prop" || return 1
+        if grep -qx 'duManaged=1' "$old/module.prop"; then return 1; fi
+        [ -f "$old/bin/rusttier-one" ] && [ ! -L "$old/bin/rusttier-one" ] &&
+            [ -x "$old/bin/rusttier-one" ] && [ "$(stat -c '%u' "$old/bin/rusttier-one")" = 0 ] || return 1
+        [ -f "$old/disable" ] && [ ! -L "$old/disable" ] && [ "$(stat -c '%u' "$old/disable")" = 0 ] || return 1
+        require_absent "$old/remove" && require_absent "$old/update" || return 1
+    fi
     # Old supervisor may still be draining after a disable toggle. Its recorded
     # PID alone is never trusted or signalled. Check only that exact live PID's
     # command identity; unreadable/malformed evidence refuses new ownership.
@@ -40,15 +45,79 @@ require_fallback_disabled() {
     fi
     return 0
 }
-strict_rt_config() {
+# First identity provisioning is authorized only for a native-created, pristine
+# private directory. An interrupted or partial preexisting directory is not fresh.
+strict_private_state() {
+    require_private_dir "$STATE_DIR" && require_private_file "$CONF_FILE" || return 1
+    require_absent "$STATE_DIR/droidunit.generation" || return 1
+    if ! require_absent "$STATE_DIR/droidunit.fresh"; then
+        require_private_file "$STATE_DIR/droidunit.fresh" || return 1
+        [ "$(cat "$STATE_DIR/droidunit.fresh")" = rusttier-one-du-fresh-v1 ] || return 1
+        # Enumerate all entries including dotfiles; only config and fresh permit.
+        for entry in "$STATE_DIR"/* "$STATE_DIR"/.[!.]* "$STATE_DIR"/..?*; do
+            [ -e "$entry" ] || [ -L "$entry" ] || continue
+            case "$entry" in "$CONF_FILE"|"$STATE_DIR/droidunit.fresh") ;; *) return 1;; esac
+        done
+    else
+        # Only existence and metadata, never display or copy credentials.
+        require_private_file "$STATE_DIR/identity.secret" && [ -s "$STATE_DIR/identity.secret" ] &&
+            require_private_file "$STATE_DIR/identity.public" && [ -s "$STATE_DIR/identity.public" ] || return 1
+    fi
+}
+strict_no_legacy_process() {
+    for proc in /proc/[0-9]*/comm; do
+        [ -r "$proc" ] || continue
+        IFS= read -r comm < "$proc" || continue
+        [ "$comm" != rusttier-one ] && [ "$comm" != rusttierd ] || return 1
+    done
+    return 0
+}
+strict_native_owner() {
     [ "$(id -u)" = 0 ] && [ "$(id -g)" = 0 ] || return 1
     [ -f "$MODDIR/module.prop" ] && [ ! -L "$MODDIR/module.prop" ] || return 1
     grep -qx 'id=rusttier-one-du-substrate' "$MODDIR/module.prop" && grep -qx 'duManaged=1' "$MODDIR/module.prop" || return 1
     require_absent "$MODDIR/disable" && require_absent "$MODDIR/remove" && require_absent "$MODDIR/update" || return 1
-    require_fallback_disabled || return 1
-    require_private_dir "$STATE_DIR" && require_private_file "$CONF_FILE" || return 1
-    # Check only existence and metadata. Never display credentials or keys.
-    require_private_file "$STATE_DIR/identity.secret" && [ -s "$STATE_DIR/identity.secret" ] || return 1
+    require_fallback_disabled && strict_no_legacy_process || return 1
+}
+require_state_record() {
+    require_private_file "$STATE_RECORD" && [ "$(cat "$STATE_RECORD")" = rusttier-one-du-state-v1 ]
+}
+create_state_record() {
+    # Durable sibling survives loss of the node directory. Only a native
+    # provider with a verified existing/pristine state may establish it.
+    ( umask 077; set -C; printf '%s\n' rusttier-one-du-state-v1 > "$STATE_RECORD" ) || return 1
+    require_state_record || return 1
+    sync -f "$STATE_RECORD" 2>/dev/null || sync || return 1
+    sync -f "$(dirname "$STATE_RECORD")" 2>/dev/null || sync || return 1
+}
+prepare_fresh_state() {
+    # Provider-only. An absent state directory after any prior provisioning is
+    # ambiguous data loss, never permission to generate another identity.
+    strict_native_owner && [ "$(getenforce)" = Enforcing ] || return 1
+    if ! require_absent "$STATE_DIR"; then
+        strict_private_state || return 1
+        if require_absent "$STATE_RECORD"; then create_state_record; else require_state_record; fi
+        return $?
+    fi
+    require_absent "$LEGACY_STATE_DIR" && require_absent "$STATE_RECORD" || return 1
+    # Write durable external record first. If boot is interrupted before mkdir,
+    # the next boot refuses automatic provisioning rather than resetting.
+    create_state_record || return 1
+    mkdir -m 0700 "$STATE_DIR" || return 1
+    require_private_dir "$STATE_DIR" || return 1
+    ( umask 077; set -C; cat > "$CONF_FILE" <<'CONFIG'
+APP_PACKAGE=org.rusttier.android.ksu
+SOCKET_DIR=/dev/rusttier-one
+SOCKET_PATH=/dev/rusttier-one/rusttier.sock
+ROUTE_TABLE=250
+ROUTE_RULE_PRIORITY=9500
+CONFIG
+    ) || return 1
+    ( umask 077; set -C; printf '%s\n' rusttier-one-du-fresh-v1 > "$STATE_DIR/droidunit.fresh" ) || return 1
+    strict_private_state
+}
+strict_rt_config() {
+    strict_native_owner && strict_private_state && require_state_record || return 1
     load_config
     # First rollout deliberately supports the existing standard app endpoint
     # only. Do not overwrite or silently reinterpret custom socket settings.
@@ -63,11 +132,7 @@ strict_rt_config() {
     # Probe only open/close of the character device: no ioctl/TAP allocation.
     ( exec 9<>"$tun" ) || return 1
     # Never send a signal based on a pidfile; reject a surviving old daemon.
-    for proc in /proc/[0-9]*/comm; do
-        [ -r "$proc" ] || continue
-        IFS= read -r comm < "$proc" || continue
-        [ "$comm" != rusttier-one ] && [ "$comm" != rusttierd ] || return 1
-    done
+    strict_no_legacy_process || return 1
     require_absent "$SOCKET_PATH" && require_absent "$SOCKET_DIR/du-ready/ready.sock"
 }
 strict_prepare_socket_dirs() {

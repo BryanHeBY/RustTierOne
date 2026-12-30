@@ -286,6 +286,12 @@ async fn run(
     if !options.headless {
         tap::open_tun()?;
     }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let du_fresh = if options.du_managed {
+        du_runtime::FreshPermit::classify(home)?
+    } else {
+        None
+    };
     let (mut store, newly_opened) = DirectoryStateStore::open_with_initialization_status(home)
         .map_err(|error| {
             format!(
@@ -295,10 +301,14 @@ async fn run(
         })?;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let du_generation = if options.du_managed {
-        if newly_opened {
-            return Err(io::Error::other("DU mode requires an existing RT identity/state").into());
+        let generation = du_runtime::Generation::acquire(home)?;
+        if let Some(permit) = du_fresh {
+            permit.consume(newly_opened)?;
+            vault::initialize_du_identity(&mut store).await?;
+        } else {
+            vault::validate_du_identity(&mut store)?;
         }
-        Some(du_runtime::Generation::acquire(home)?)
+        Some(generation)
     } else {
         None
     };
@@ -310,6 +320,10 @@ async fn run(
     // replaces the key and restarts the node without admitting another daemon.
     let daemon = async {
         let mut initialize = newly_opened || options.initialize_identity;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if options.du_managed {
+            initialize = false;
+        }
         let mut startup_stop = shutdown.clone();
         while !*shutdown.borrow() {
             drained.send_replace(false);

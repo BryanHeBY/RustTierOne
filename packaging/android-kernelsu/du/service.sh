@@ -4,6 +4,10 @@ set -eu
 umask 077
 MODDIR=/data/adb/modules/rusttier-one-du-substrate
 STATE_DIR=/data/local/rusttier-one
+STATE_RECORD="$STATE_DIR.du-provisioned"
+CONF_FILE="$STATE_DIR/ksu.conf"
+LEGACY_STATE_DIR=/data/adb/rusttier-one
+SUPERVISOR_PID_FILE="$STATE_DIR/ksu-supervisor.pid"
 . "$MODDIR/common.sh"
 . "$MODDIR/du-common.sh"
 while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done
@@ -14,7 +18,7 @@ if [ -e "$MARKER" ] || [ -L "$MARKER" ]; then
     require_private_file "$MARKER" || exit 1
     rm -f "$MARKER"
 fi
-strict_rt_config && strict_prepare_socket_dirs || exit 1
+prepare_fresh_state && strict_rt_config && strict_prepare_socket_dirs || exit 1
 version_code=$(sed -n 's/^versionCode=//p' "$MODDIR/module.prop")
 case "$version_code" in ''|*[!0-9]*) exit 1;; esac
 boot=$(cat /proc/sys/kernel/random/boot_id)
