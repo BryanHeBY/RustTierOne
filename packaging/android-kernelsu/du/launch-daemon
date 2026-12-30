@@ -1,0 +1,39 @@
+#!/system/bin/sh
+set -eu
+umask 077
+[ "$(id -u)" = 0 ] && [ "$(id -g)" = 0 ] || exit 1
+BIN="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)"
+REV="${BIN%/payload/bin}"
+REVISIONS=/data/local/droidunit/packages/rusttier-one-du/revisions
+[ "$BIN" = "$REV/payload/bin" ] && [ "${REV%/*}" = "$REVISIONS" ] || exit 1
+hash="${REV##*/}"
+[ "${#hash}" -eq 64 ] || exit 1
+case "$hash" in *[!0123456789abcdef]*) exit 1;; esac
+for dir in /data/local/droidunit /data/local/droidunit/packages /data/local/droidunit/packages/rusttier-one-du "$REVISIONS" "$REV" "$REV/payload" "$BIN"; do
+    [ -d "$dir" ] && [ ! -L "$dir" ] && [ "$(stat -c '%u:%g:%a' "$dir")" = 0:0:700 ] || exit 1
+done
+manifest="$REV/manifest.json"
+[ -f "$manifest" ] && [ ! -L "$manifest" ] && [ "$(stat -c '%u:%g:%a' "$manifest")" = 0:0:400 ] || exit 1
+[ "$(sha256sum "$manifest" | cut -d ' ' -f1)" = "$hash" ] || exit 1
+# DU verified current signing trust, exact registered revision and KSU readiness
+# immediately before starting this launcher, including in a pending transaction.
+for name in launch-daemon rusttier-one common.sh du-common.sh; do
+    path="$BIN/$name"
+    [ -f "$path" ] && [ ! -L "$path" ] && [ -x "$path" ] && [ "$(stat -c '%u:%g:%a' "$path")" = 0:0:500 ] || exit 1
+    digest=$(sha256sum "$path" | cut -d ' ' -f1)
+    grep -Fq "\"executable\":true,\"path\":\"payload/bin/$name\",\"sha256\":\"$digest\"" "$manifest" || exit 1
+done
+MODDIR=/data/adb/modules/rusttier-one
+STATE_DIR=/data/local/rusttier-one
+. "$BIN/common.sh"
+. "$BIN/du-common.sh"
+strict_rt_config && strict_prepare_socket_dirs || exit 1
+require_private_file /data/local/droidunit/ksu-readiness/rusttier-one.json || exit 1
+set -- --management-allow-peer-uid 0
+if [ "$APP_UID" != 0 ]; then
+    set -- "$@" --management-socket-group "$APP_UID" --management-allow-peer-uid "$APP_UID"
+fi
+export SSL_CERT_DIR=/apex/com.android.conscrypt/cacerts:/system/etc/security/cacerts
+exec "$BIN/rusttier-one" -U -D "$STATE_DIR" --du-managed \
+    --du-ready-socket "$SOCKET_DIR/du-ready/ready.sock" --management-socket "$SOCKET_PATH" "$@" \
+    --route-table "$ROUTE_TABLE" --route-rule-priority "$ROUTE_RULE_PRIORITY"

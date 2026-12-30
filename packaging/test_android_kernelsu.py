@@ -790,5 +790,44 @@ class AndroidKernelSuPackagingTests(TestCase):
                     self.assertNotEqual(result.returncode, 0)
 
 
+class AndroidDroidUnitPackagingTests(TestCase):
+    def test_fixture_split_has_exact_daemon_and_no_native_daemon(self):
+        import hashlib
+        import tarfile
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / "rusttier-one"
+            binary.write_bytes(make_arm64_bionic_elf())
+            standalone = root / "standalone"
+            subprocess.run(["bash", str(MODULE_DIR / "build.sh"), "0.1.0", str(binary), str(standalone)], check=True, stdout=subprocess.DEVNULL)
+            normal = standalone / "rusttier-one-v0.1.0-android-arm64-kernelsu.zip"
+            out = root / "du"
+            args = [sys.executable, str(MODULE_DIR / "du/build_split.py"), "--standalone", str(normal), "--out", str(out), "--version-code", "101", "--key-id", "fixture-rt-ci", "--fixture-key"]
+            subprocess.run(args, check=True, stdout=subprocess.DEVNULL)
+            with ZipFile(out / "rusttier-one-v0.1.0-android-arm64-du-substrate.zip") as z:
+                self.assertNotIn("bin/rusttier-one", z.namelist())
+                self.assertIn(b"duManaged=1", z.read("module.prop"))
+                self.assertEqual(z.read("sepolicy.rule"), (MODULE_DIR / "sepolicy.rule").read_bytes())
+                self.assertNotIn(b"stop_daemon", z.read("uninstall.sh"))
+            archive=out / "rusttier-one-du-0.1.0+du.1-arm64.du.tar.gz"
+            with tarfile.open(archive, "r:gz") as t:
+                manifest=json.load(t.extractfile("manifest.json"))
+                self.assertEqual(t.extractfile("payload/bin/rusttier-one").read(), binary.read_bytes())
+                for entry in manifest["files"]:
+                    self.assertEqual(hashlib.sha256(t.extractfile(entry["path"]).read()).hexdigest(),entry["sha256"])
+                self.assertTrue(manifest["services"][0]["autostart"])
+                self.assertTrue(manifest["services"][0]["require_graceful_stop"])
+                self.assertTrue(manifest["services"][0]["inherit_android_runtime"])
+                self.assertEqual(manifest["requires_ksu"], [{"id":"rusttier-one","min_version_code":101}])
+                self.assertTrue(json.load(t.extractfile("payload/claim.json"))["fixture_only"])
+                self.assertNotIn(b"package resolve-executable",t.extractfile("payload/bin/launch-daemon").read())
+            self.assertFalse(list(out.glob("*.pem")))
+            self.assertEqual(archive.read_bytes()[4:8], b"\x00"*4, "gzip timestamp must be deterministic")
+            incomplete=root/"invalid.zip"
+            with ZipFile(incomplete,"w") as z:z.writestr("module.prop",b"id=rusttier-one")
+            bad_args=args.copy();bad_args[3]=str(incomplete);bad_args[5]=str(root/"bad")
+            self.assertNotEqual(subprocess.run(bad_args,capture_output=True).returncode,0)
+
+
 if __name__ == "__main__":
     main()

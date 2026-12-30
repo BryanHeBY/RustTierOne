@@ -1,0 +1,7 @@
+#!/system/bin/sh
+set -eu
+# Root-only interactive compatibility wrapper: offline resolution is intentionally
+# refused during pending transitions, never used by the supervised launch.
+[ "$(id -u)" = 0 ] || exit 1
+p=$(/data/adb/modules/droidunit/bin/ductl package resolve-executable rusttier-one-du bin/rusttier-one)
+exec "$p" -q -D "${RUSTTIER_STATE_DIR:-/data/local/rusttier-one}" "$@"
