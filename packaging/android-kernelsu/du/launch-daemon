@@ -23,12 +23,12 @@ for name in launch-daemon rusttier-one common.sh du-common.sh; do
     digest=$(sha256sum "$path" | cut -d ' ' -f1)
     grep -Fq "\"executable\":true,\"path\":\"payload/bin/$name\",\"sha256\":\"$digest\"" "$manifest" || exit 1
 done
-MODDIR=/data/adb/modules/rusttier-one
+MODDIR=/data/adb/modules/rusttier-one-du-substrate
 STATE_DIR=/data/local/rusttier-one
 . "$BIN/common.sh"
 . "$BIN/du-common.sh"
 strict_rt_config && strict_prepare_socket_dirs || exit 1
-require_private_file /data/local/droidunit/ksu-readiness/rusttier-one.json || exit 1
+require_private_file /data/local/droidunit/ksu-readiness/rusttier-one-du-substrate.json || exit 1
 set -- --management-allow-peer-uid 0
 if [ "$APP_UID" != 0 ]; then
     set -- "$@" --management-socket-group "$APP_UID" --management-allow-peer-uid "$APP_UID"

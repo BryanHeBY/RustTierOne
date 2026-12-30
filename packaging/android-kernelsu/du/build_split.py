@@ -47,7 +47,7 @@ def build(args):
         require(files[name][0]==checked_regular(HERE.parent/name),f'Standalone source mismatch {name}')
     require(files['bin/rusttier-cli'][0]==checked_regular(HERE.parent/'rusttier-cli'),'Standalone CLI mismatch')
     require(files['customize.sh'][0]==checked_regular(HERE.parent/'customize.sh').replace(b'@ARCH@',arch.encode()),'Standalone installer mismatch')
-    prop_bytes=(f'id=rusttier-one\nname=RustTierOne (DroidUnit substrate)\nversion={version}-du.1\nversionCode={args.version_code}\nauthor=RustTierOne\ndescription=Boot substrate only; DroidUnit owns foreground RT daemon\nduManaged=1\n').encode()
+    prop_bytes=(f'id=rusttier-one-du-substrate\nname=RustTierOne (DroidUnit substrate)\nversion={version}-du.2\nversionCode={args.version_code}\nauthor=RustTierOne\ndescription=Boot substrate only; DroidUnit owns foreground RT daemon\nduManaged=1\n').encode()
     files['module.prop']=(prop_bytes,archive_info('module.prop',0o644))
     for name in ('service.sh','action.sh','uninstall.sh','customize.sh','du-common.sh'):
         content=checked_regular(HERE/name).replace(b'@ARCH@',arch.encode()) if name=='customize.sh' else checked_regular(HERE/name)
@@ -59,9 +59,9 @@ def build(args):
     with zipfile.ZipFile(shim) as z:
         require(z.testzip() is None and 'bin/rusttier-one' not in z.namelist(),'Thin ZIP verification failed')
         require(z.read('sepolicy.rule')==checked_regular(HERE.parent/'sepolicy.rule'),'SELinux policy changed')
-    claim={'schema_version':1,'package':'rusttier-one-du','native_ksu':'rusttier-one','version_code':args.version_code,'module_prop_sha256':sha(prop_bytes),'native_zip_sha256':sha(shim.read_bytes()),'standalone_zip_sha256':sha(blob),'daemon_sha256':sha(daemon),'fixture_only':args.fixture_key,'android_runtime_verified':False,'network_restart_required':True}
+    claim={'schema_version':1,'package':'rusttier-one-du','native_ksu':'rusttier-one-du-substrate','retained_fallback_ksu':'rusttier-one','version_code':args.version_code,'module_prop_sha256':sha(prop_bytes),'native_zip_sha256':sha(shim.read_bytes()),'standalone_zip_sha256':sha(blob),'daemon_sha256':sha(daemon),'fixture_only':args.fixture_key,'android_runtime_verified':False,'network_restart_required':True}
     payload={'payload/bin/rusttier-one':(daemon,True),'payload/bin/launch-daemon':(checked_regular(HERE/'launch-daemon'),True),'payload/bin/common.sh':(checked_regular(HERE.parent/'common.sh'),True),'payload/bin/du-common.sh':(checked_regular(HERE/'du-common.sh'),True),'payload/claim.json':(json.dumps(claim,sort_keys=True,indent=2).encode()+b'\n',False)}
-    manifest={'schema_version':1,'id':'rusttier-one-du','version':version[1:]+'+du.1','key_id':args.key_id,'files':[dict(path=p,sha256=sha(b),size=len(b),executable=exe) for p,(b,exe) in sorted(payload.items())],'services':[dict(id='daemon',argv=['bin/launch-daemon'],env={},depends_on=[],autostart=True,inherit_android_runtime=True,readiness={'kind':'unix_socket','path':'/dev/rusttier-one/du-ready/ready.sock','timeout_ms':45000},restart='on_failure',stop_grace_ms=60000,require_graceful_stop=True)],'requires_ksu':[dict(id='rusttier-one',min_version_code=args.version_code)]}
+    manifest={'schema_version':1,'id':'rusttier-one-du','version':version[1:]+'+du.2','key_id':args.key_id,'files':[dict(path=p,sha256=sha(b),size=len(b),executable=exe) for p,(b,exe) in sorted(payload.items())],'services':[dict(id='daemon',argv=['bin/launch-daemon'],env={},depends_on=[],autostart=True,inherit_android_runtime=True,readiness={'kind':'unix_socket','path':'/dev/rusttier-one/du-ready/ready.sock','timeout_ms':45000},restart='on_failure',stop_grace_ms=60000,require_graceful_stop=True)],'requires_ksu':[dict(id='rusttier-one-du-substrate',min_version_code=args.version_code)]}
     raw=json.dumps(manifest,sort_keys=True,separators=(',',':')).encode()
     with tempfile.TemporaryDirectory(prefix='rt-du-sign-') as td:
         temp=pathlib.Path(td); key=args.signing_key
@@ -76,7 +76,7 @@ def build(args):
         subprocess.run(['openssl','pkeyutl','-verify','-rawin','-pubin','-keyform','DER','-inkey',str(temp/'pub.der'),'-in',str(temp/'message'),'-sigfile',str(temp/'sig')],check=True)
         sig=(temp/'sig').read_bytes();require(len(sig)==64,'Invalid signature')
         (args.out/f'{args.key_id}.pub').write_bytes(public[12:])
-    out=args.out/f'rusttier-one-du-{version[1:]}+du.1-{arch}.du.tar.gz'
+    out=args.out/f'rusttier-one-du-{version[1:]}+du.2-{arch}.du.tar.gz'
     with out.open('xb') as stream, gzip.GzipFile(filename='',mode='wb',fileobj=stream,mtime=0) as gz, tarfile.open(fileobj=gz,mode='w',format=tarfile.USTAR_FORMAT) as tar:
         for name,(data,exe) in {'manifest.json':(raw,False),'manifest.sig':(sig,False),**payload}.items():
             i=tarfile.TarInfo(name);i.size=len(data);i.mode=0o755 if exe else 0o644;i.mtime=0;tar.addfile(i,io.BytesIO(data))

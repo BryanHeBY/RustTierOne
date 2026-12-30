@@ -10,7 +10,7 @@ Same source, two distributions:
 
 | Component | Standalone KSU ZIP | Hybrid KSU thin ZIP + signed DU TAR |
 |---|---|---|
-| Native module | `rusttier-one`, skip_mount, existing sepolicy | Same ID, distinct versionCode, duManaged=1, skip_mount, same policy |
+| Native module | `rusttier-one`, skip_mount, existing sepolicy | `rusttier-one-du-substrate`, distinct native ID, duManaged=1, skip_mount, same policy; old `rusttier-one` remains installed and disabled |
 | Boot substrate | legacy state migration, state/config permissions, package UID and labelled socket parent | Strict validated existing substrate (no state migration), actual TUN open/close and current-boot attestation |
 | Foreground process | legacy KSU service.sh supervisor | exact signed DU payload, `rusttier-one -U -D /data/local/rusttier-one`, never `-d` |
 | Root CLI | existing multicall `rusttier-cli` wrapper | wrapper resolves authenticated active DU executable only outside transactions; process launch uses revision-local binary directly |
@@ -24,6 +24,31 @@ replaceable. TAP FD and network routing belong to the running RT daemon, so
 **a manager restart is a network restart**. No claim of uninterrupted tunnel,
 TCP session or peer link is permissible. Use separately verified out-of-band
 administrative connectivity, never the RT path being replaced.
+
+## Exclusive fallback ownership
+
+The old full native module stays installed at `/data/adb/modules/rusttier-one`.
+Do not install a thin ZIP with that same ID: it would replace the full module
+and eliminate the convenient KSU toggle fallback. The new thin module lives
+at `/data/adb/modules/rusttier-one-du-substrate`. Its boot marker is
+`/data/local/droidunit/ksu-readiness/rusttier-one-du-substrate.json`, and the
+signed DU manifest depends on that distinct ID. The old full ZIP and native
+wrapper remain untouched; the new wrapper is under the new substrate `bin/`.
+
+Both boot provider and signed revision-local launcher require the retained old
+full module (correct ID, root-owned regular module.prop and executable daemon),
+explicit old `disable` marker, no old remove/update/pending staging or new
+pending staging, no actual legacy daemon, no live identified legacy supervisor,
+and no dirty DU generation or stale endpoint. They never toggle either module,
+remove a foreign endpoint, or signal a PID. The shared state directory lock
+provides another exclusive daemon guard. If old is re-enabled after a valid
+attestation, a later DU spawn still refuses. There is no safe automatic mutual
+switch if a root operator runs old `action.sh` or manually bypasses KSU flags;
+that legacy script does not recognize DU ownership and must not be used while
+DU owns RT. Do not boot with both native modules enabled: their identical
+static SELinux policy definitions may collide before the new provider can deny.
+Always maintain exclusive boot intent; if accidentally both enabled, disable
+thin and cold reboot to recover with old only.
 
 The current KSU `service.sh` owns a background child, restarts it with backoff;
 `action.sh` and `uninstall.sh` call stale-PID-oriented stop helpers and unlink
@@ -79,7 +104,7 @@ ROUTE_RULE_PRIORITY rather than silently resetting; reject unvalidated custom
 paths, symlinks or unsafe ownership. DU verification must bind attested current
 boot, native version and module.prop/time, not just `duManaged=1` metadata.
 
-The signed DU manifest (v1, package `rusttier-one-du`, service `daemon`) includes `requires_ksu: [{id:"rusttier-one",min_version_code:<allocated>}]`,
+The signed DU manifest (v1, package `rusttier-one-du`, service `daemon`) includes `requires_ksu: [{id:"rusttier-one-du-substrate",min_version_code:<allocated>}]`,
 `inherit_android_runtime:true`, `autostart:true` plus explicit package.enable
 AFTER acceptance, restart on_failure, verified readiness socket and strict stop.
 Do not reuse module versionCode without an explicit allocation above current
@@ -100,8 +125,7 @@ Build the actual normal Bionic daemon using the existing native cross-build
       --out <fresh-output-dir> --abi arm64-v8a --version-code 101 \
       --key-id fixture-rt --fixture-key
 
-Fixture native versionCode101 is allocated above current native100 for this
-candidate; verify installed actual version before any real migration. Formal
+Fixture native versionCode101 belongs to the distinct substrate ID; verify actual installed full module before any real migration. Candidate DU version `0.1.0+du.2` supersedes the same-ID fixture `+du.1` and is not compatible with that old thin ID. Formal
 DU output is deterministic gzip `.du.tar.gz`, never raw TAR/zstd release. The
 builder requires exact known standalone ZIP entries and source bytes, verifies
 ELF ABI/16 KiB alignment, preserves original SELinux policy, removes only native
@@ -147,17 +171,32 @@ proven by this local fixture. Not for live installation until device acceptance.
   exact UDS label/DAC/UID, business status/auth versus readiness, restart with
   correct app UID and state, no application visibility regressions.
 - Real phone migration only under explicit user authorization and working
-  independently tested alternate path. Back up exact existing native ZIP and
-  state securely without emitting keys; record only integrity digests and status.
-  Confirm no active management mutation, native PID owner and original identity,
-  route/rule/UDS/network state. Stage same native ID thin, verified reboot and
-  substrate attestation, install DU package, start, verify actual node identity,
-  addresses, peers, traffic and other modules (MZ/DAK/LXC), then enable boot.
-  State and node credentials remain in original private path. Do not uninstall
-  native old module first. Never hot-restart remotely using only RT ingress.
-- Rollback: stop DU with strict clean result (do not delete persistent state),
-  disable DU boot intent, stage exact old standalone ZIP, reboot using alternate
-  path, confirm native service and overlay session. If cleanup or startup is
-  uncertain, preserve recovery marker and avoid reboot/route clearing until
-  operator has reconciled exact ownership. Never blind `ip rule flush`, global
-  firewall deletion, or identity regeneration as rollback.
+  **independent LAN/USB DAK or local unlocked KSU Manager access**. Test actual
+  alternate command and file transfer path before touching RT; no RT-based path
+  is sufficient to recover RT. Back up exact installed old full ZIP and state
+  securely without emitting keys; record only integrity digests and status.
+  Confirm no active management mutation and original identity/route/UDS state.
+  Stage the distinct thin ZIP while old full remains present. Disable old full
+  in KSU, leave thin enabled, verify both boot flags and no old/new staging
+  conflict, then cold reboot. The provider must attest the thin ID, current boot
+  and actual old disabled state before signed DU package start. Install DU
+  package, start manually, verify node identity, addresses, peers, traffic and
+  other modules (MZ/DAK/LXC), then explicitly enable DU package boot intent.
+  Existing state and credentials remain at the original private path throughout.
+- Clean fallback: via the independent path or locally, stop DU service and
+  confirm PID absent, clean generation removal and no business/readiness socket;
+  disable DU boot intent. Disable the thin native module, enable the retained
+  old full native module, verify exclusive flags and reboot. Old runs only after
+  this clean cold transition. Do not need to reinstall the old ZIP. If original
+  full module has been accidentally removed, restore its exact archived ZIP
+  through KSU and follow the same cold procedure.
+- Failed DU start or uncertain stop: do not start the old native service/action
+  hot. Use independent path or local KSU Manager, preserve recovery/dirty
+  evidence, prevent DU autostart (if DU unavailable, disabling its thin native
+  dependency is essential), disable thin and enable old full only, then cold
+  reboot so old kernel routes/firewall/TAP state is gone with the old boot.
+  Confirm old identity/management/overlay remotely through independent path.
+  The retained DU dirty marker is diagnosis evidence; old standalone ignores
+  it and can recover after cold boot. Do not erase it simply because old runs;
+  future DU re-entry requires a separate audited reconciliation. Never blind
+  `ip rule flush`, global firewall deletion or identity regeneration as rollback.
