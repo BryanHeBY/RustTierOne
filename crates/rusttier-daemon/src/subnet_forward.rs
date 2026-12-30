@@ -1313,21 +1313,33 @@ impl SubnetForwardController {
             .map(|_| ())
     }
 
-    pub(crate) async fn remove(&self) {
+    pub(crate) async fn remove_checked(&self) -> io::Result<()> {
+        self.remove_checked_with(|| SystemFirewallExecutor {
+            backends: FirewallBackends::discover(),
+        })
+        .await
+    }
+
+    async fn remove_checked_with<F, E>(&self, mut executor: F) -> io::Result<()>
+    where
+        F: FnMut() -> E,
+        E: FirewallExecutor + Send + 'static,
+    {
+        let mut last_error = None;
         for attempt in 0..3 {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            match self
-                .remove_with(|| SystemFirewallExecutor {
-                    backends: FirewallBackends::discover(),
-                })
-                .await
-            {
-                Ok(()) => break,
-                Err(error) => eprintln!("rusttier-one could not remove subnet forwarding: {error}"),
+            let attempt_executor = executor();
+            match self.remove_with(move || attempt_executor).await {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    eprintln!("rusttier-one could not remove subnet forwarding: {error}");
+                    last_error = Some(error);
+                }
             }
         }
+        Err(last_error.expect("at least one cleanup attempt"))
     }
 }
 
@@ -2027,14 +2039,22 @@ mod tests {
         controller.apply_grants_with(next, good).await.unwrap();
         assert_parameters(dir.path(), "lxcbr0", true);
         assert_parameters(dir.path(), "lan0", false);
+        let mut attempts = 0;
         assert!(
             controller
-                .remove_with(|| FaultyFirewall {
-                    fail_cleanup_ipt_v4: true,
-                    ..Default::default()
+                .remove_checked_with(|| {
+                    attempts += 1;
+                    FaultyFirewall {
+                        fail_cleanup_ipt_v4: true,
+                        ..Default::default()
+                    }
                 })
                 .await
                 .is_err()
+        );
+        assert_eq!(
+            attempts, 3,
+            "shutdown must report failure after bounded retries"
         );
         assert!(controller.state.lock().unwrap().iptables_v4_applied);
         for name in ["zt0", "lxcbr0"] {

@@ -2304,7 +2304,7 @@ async fn kernel_tap_subnet_forwarding_and_nat_exemption() {
     assert_eq!(readded.iter().next().unwrap().local_iface, br_b);
 
     // Teardown restores sysctls and removes all owned rules/chains/tables.
-    fwd.remove().await;
+    fwd.remove_checked().await.unwrap();
     policy_rules.remove().await;
     assert_eq!(fs::read_to_string(&rt_fwd_path).unwrap().trim(), "0");
     assert_eq!(fs::read_to_string(&br_fwd_path).unwrap().trim(), "0");

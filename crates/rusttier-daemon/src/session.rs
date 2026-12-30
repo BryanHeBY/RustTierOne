@@ -284,6 +284,10 @@ pub(super) async fn run(
         let mut http = http;
         if let Some(socket) = &options.management_socket {
             let policy = management::LocalSocketPolicy {
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                du_strict: options.du_managed,
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                du_strict: false,
                 socket_group: options.management_socket_group,
                 allowed_peer_uids: options.management_allow_peer_uids.clone(),
                 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -437,9 +441,10 @@ pub(super) async fn run(
             if let Some(controller) = port_forward {
                 controller.remove().await;
             }
-            subnet_forward.remove().await;
+            // Startup already failed. Attempt all cleanup, preserving the startup error.
+            let _ = subnet_forward.remove_checked().await;
             if let Some(rules) = policy_rules {
-                rules.remove().await;
+                let _ = rules.remove_checked().await;
             }
         }
         return Err(error.into());
@@ -514,21 +519,65 @@ pub(super) async fn run(
     // Give the signal receiver a poll before handing readiness to the launcher.
     tokio::task::yield_now().await;
     let cancelled = *shutdown.borrow();
+    // Management UDS bind happens early; only this late provider represents
+    // initialized node/config/runtime. No early ready on a failed startup.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let (du_ready, readiness_error) = if !cancelled {
+        match options
+            .du_ready_socket
+            .as_deref()
+            .map(crate::du_runtime::ReadySocket::bind)
+            .transpose()
+        {
+            Ok(ready) => (ready, None),
+            Err(error) => (None, Some(error)),
+        }
+    } else {
+        (None, None)
+    };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let readiness_failed = readiness_error.is_some();
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let readiness_failed = false;
     let server = management::serve(
         http,
         app,
         async move {
-            tokio::select! {
-                _ = shutdown.wait_for(|stop| *stop) => {},
-                _ = node.wait_for_stop() => {},
+            if !readiness_failed {
+                tokio::select! {
+                    _ = shutdown.wait_for(|stop| *stop) => {},
+                    _ = node.wait_for_stop() => {},
+                }
             }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            drop(du_ready);
         },
         mutations.close_and_wait(),
     );
-    if !cancelled {
+    if !cancelled && !readiness_failed {
         startup.ready();
     }
     server.await;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let endpoint_cleanup = if options.du_managed {
+        // Drops attempt exact-inode unlink. A changed/remaining pathname must
+        // prevent a clean-stop claim even though network teardown proceeds.
+        [
+            options.management_socket.as_deref(),
+            options.du_ready_socket.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .try_for_each(|path| match std::fs::symlink_metadata(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+            Ok(_) => Err(io::Error::other(
+                "DU socket endpoint remained after shutdown",
+            )),
+        })
+    } else {
+        Ok(())
+    };
     drained.send_replace(true);
     let _ = stop_cache.send(());
     let _ = stop_reload.send(());
@@ -553,7 +602,7 @@ pub(super) async fn run(
         None => Ok(()),
     };
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
+    let policy_cleanup = {
         if let Some(task) = port_forward_task {
             task.abort();
             let _ = task.await;
@@ -567,11 +616,15 @@ pub(super) async fn run(
             task.abort();
             let _ = task.await;
         }
-        subnet_forward.remove().await;
-        if let Some(rules) = policy_rules {
-            rules.remove().await;
-        }
-    }
+        let subnet_cleanup = subnet_forward.remove_checked().await;
+        let rule_cleanup = match policy_rules {
+            Some(rules) => rules.remove_checked().await,
+            None => Ok(()),
+        };
+        // Both cleanups run even when one fails. Do not report a clean daemon
+        // stop when owned kernel state remains uncertain.
+        subnet_cleanup.and(rule_cleanup)
+    };
     #[cfg(windows)]
     if let (Some(stop), Some(task)) = (stop_adapters, tap_task) {
         let _ = stop.send(());
@@ -587,8 +640,16 @@ pub(super) async fn run(
     let discovery_cleanup = discovery.remove();
     #[cfg(any(target_os = "linux", target_os = "android"))]
     tap_shutdown?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    policy_cleanup?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    endpoint_cleanup?;
     discovery_cleanup?;
     node_shutdown?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Some(error) = readiness_error {
+        return Err(error.into());
+    }
     if cancelled {
         Err(lifecycle::startup_cancelled().into())
     } else {

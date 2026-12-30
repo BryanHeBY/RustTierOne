@@ -170,7 +170,7 @@ impl PolicyRules {
             Ok(count) => Ok((rules, count)),
             Err(error) => {
                 // A failed installation has no future reconciliation tick.
-                rules.remove().await;
+                let _ = rules.remove_checked().await;
                 Err(error)
             }
         }
@@ -342,12 +342,20 @@ impl PolicyRules {
         Ok(())
     }
 
-    pub async fn remove(mut self) {
+    pub async fn remove_checked(self) -> std::io::Result<()> {
+        self.remove_checked_with(netlink::change).await
+    }
+
+    async fn remove_checked_with<F, Fut>(mut self, mut change: F) -> std::io::Result<()>
+    where
+        F: FnMut(RouteNetlinkMessage, bool) -> Fut,
+        Fut: std::future::Future<Output = std::io::Result<()>>,
+    {
         // No worker remains to reconcile after shutdown. Retry transient deletes
         // briefly while still attempting every owned rule in each pass.
         for pass in 0..3 {
             if self.installed.is_empty() {
-                return;
+                return Ok(());
             }
             if pass > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -360,10 +368,25 @@ impl PolicyRules {
                     self.priority,
                     &rule.selector,
                 );
-                let result = netlink::change(RouteNetlinkMessage::DelRule(message), false).await;
+                let result = change(RouteNetlinkMessage::DelRule(message), false).await;
                 let _ = self.record_deletion(&rule, result);
             }
         }
+        if self.installed.is_empty() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!(
+                "{} owned policy rules remain after teardown (table {}, priority {})",
+                self.installed.len(),
+                self.table.raw(),
+                self.priority.raw()
+            )))
+        }
+    }
+
+    #[cfg(test)]
+    pub async fn remove(self) {
+        self.remove_checked().await.expect("owned rules removed");
     }
 }
 
@@ -1759,6 +1782,43 @@ mod tests {
 
         rules.remove().await;
         assert!(read_rules().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn shutdown_reports_owned_policy_rule_cleanup_failure() {
+        let mut rules = PolicyRules {
+            table: ManagedTable::custom(249).unwrap(),
+            priority: ManagedRulePriority::new(9501).unwrap(),
+            installed: BTreeSet::new(),
+            ipv6_supported: false,
+        };
+        rules
+            .reconcile_all_with(
+                &PolicyRuleTarget::UidRanges(vec![(1000, 1000), (1002, 1002)]),
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                |_, _| async { Ok(()) },
+            )
+            .await
+            .unwrap();
+        let mut attempts = 0;
+        let error = rules
+            .remove_checked_with(|message, create| {
+                assert!(!create && matches!(message, RouteNetlinkMessage::DelRule(_)));
+                attempts += 1;
+                let attempt = attempts;
+                async move {
+                    if attempt == 1 {
+                        Ok(())
+                    } else {
+                        Err(std::io::Error::from_raw_os_error(libc::EPERM))
+                    }
+                }
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(attempts, 4, "both attempted, only failed retried twice");
+        assert!(error.to_string().contains("1 owned policy rules remain"));
     }
 
     #[tokio::test]

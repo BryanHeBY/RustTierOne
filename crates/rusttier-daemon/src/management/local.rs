@@ -15,6 +15,8 @@ const MAX_SELINUX_CONTEXT_BYTES: usize = 256;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct LocalSocketPolicy {
+    /// DU startup must not unlink any preexisting endpoint.
+    pub du_strict: bool,
     pub socket_group: Option<u32>,
     pub allowed_peer_uids: Vec<u32>,
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -46,6 +48,7 @@ impl LocalSocketPolicy {
             None => None,
         };
         Ok(ValidatedPolicy {
+            du_strict: self.du_strict,
             socket_group: self.socket_group,
             allowed_peer_uids,
             #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -55,6 +58,7 @@ impl LocalSocketPolicy {
 }
 
 struct ValidatedPolicy {
+    du_strict: bool,
     socket_group: Option<u32>,
     allowed_peer_uids: BTreeSet<u32>,
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -81,6 +85,14 @@ impl LocalListener {
         // SAFETY: These libc calls return the effective IDs of this process.
         let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
         let expected_gid = policy.socket_group.unwrap_or(gid);
+        if policy.du_strict {
+            // Native boot substrate must have prepared the exact real parent.
+            if parent.canonicalize()? != parent {
+                return Err(io::Error::other("DU socket parent must be canonical"));
+            }
+            #[cfg(target_os = "android")]
+            crate::du_runtime::check_socket_label(parent)?;
+        }
         match DirBuilder::new().mode(0o750).create(parent) {
             Ok(()) => {
                 if fs::symlink_metadata(parent)?.gid() != expected_gid {
@@ -102,6 +114,7 @@ impl LocalListener {
             ));
         }
         match fs::symlink_metadata(path) {
+            Ok(_) if policy.du_strict => return Err(io::ErrorKind::AlreadyExists.into()),
             Ok(entry) if entry.file_type().is_socket() && entry.uid() == uid => {
                 match std::os::unix::net::UnixStream::connect(path) {
                     Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
@@ -131,7 +144,23 @@ impl LocalListener {
         if metadata.gid() != expected_gid {
             lchown(path, None, Some(expected_gid))?;
         }
+        #[cfg(target_os = "android")]
+        if policy.du_strict {
+            crate::du_runtime::label_socket(path)?;
+        }
         fs::set_permissions(path, Permissions::from_mode(0o660))?;
+        if policy.du_strict {
+            let observed = fs::symlink_metadata(path)?;
+            if !observed.file_type().is_socket()
+                || observed.dev() != active.device
+                || observed.ino() != active.inode
+                || observed.uid() != uid
+                || observed.gid() != expected_gid
+                || observed.mode() & 0o777 != 0o660
+            {
+                return Err(io::Error::other("DU app socket changed during publication"));
+            }
+        }
         Ok(active)
     }
 
@@ -364,6 +393,26 @@ mod tests {
         fs::write(&socket_path, b"replacement").unwrap();
         drop(listener);
         assert_eq!(fs::read(&socket_path).unwrap(), b"replacement");
+    }
+
+    #[tokio::test]
+    async fn du_strict_refuses_stale_socket_without_unlink() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().canonicalize().unwrap().join("sockdir");
+        DirBuilder::new().mode(0o750).create(&parent).unwrap();
+        let p = parent.join("rusttier.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&p).unwrap();
+        drop(listener);
+        let old = fs::symlink_metadata(&p).unwrap();
+        let result = LocalListener::bind(
+            &p,
+            LocalSocketPolicy {
+                du_strict: true,
+                ..Default::default()
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::symlink_metadata(&p).unwrap().ino(), old.ino());
     }
 
     #[tokio::test]

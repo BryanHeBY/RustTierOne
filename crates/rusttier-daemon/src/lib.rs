@@ -7,6 +7,8 @@ mod control;
 mod credentials;
 #[cfg(all(target_os = "linux", feature = "linux-split-dns"))]
 mod dns;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod du_runtime;
 mod jsonp;
 mod lifecycle;
 mod management;
@@ -128,6 +130,14 @@ struct Options {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[arg(short = 'U', long, conflicts_with = "user")]
     keep_user: bool,
+    /// Run under root DroidUnit supervision (foreground, explicit readiness, dirty generation marker).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[arg(long, requires_all = ["du_ready_socket", "keep_user", "management_socket"], conflicts_with_all = ["daemonize", "background_child", "initialize_identity"])]
+    du_managed: bool,
+    /// Private root-only socket published only after DU-managed node startup.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[arg(long, requires = "du_managed")]
+    du_ready_socket: Option<PathBuf>,
     /// Start a background daemon and return when it is ready.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[arg(short = 'd', long)]
@@ -220,6 +230,14 @@ fn process_runtime() -> io::Result<tokio::runtime::Runtime> {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn start_linux(options: &Options, home: &Path) -> Result<(), Box<dyn Error>> {
     lifecycle::ignore_diagnostic_signals()?;
+    if options.du_managed {
+        if unsafe { libc::geteuid() } != 0 || unsafe { libc::getegid() } != 0 {
+            return Err(io::Error::other("DU mode requires root:root").into());
+        }
+        unsafe {
+            libc::umask(0o077);
+        }
+    }
     if options.daemonize {
         return Ok(lifecycle::detach(options, home)?);
     }
@@ -275,6 +293,15 @@ async fn run(
                 home.display()
             )
         })?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let du_generation = if options.du_managed {
+        if newly_opened {
+            return Err(io::Error::other("DU mode requires an existing RT identity/state").into());
+        }
+        Some(du_runtime::Generation::acquire(home)?)
+    } else {
+        None
+    };
     migration::check_ready(home)?;
     let peer_writes = peer_cache::PeerWrites::start(store.try_clone()?)?;
     let (stop, shutdown) = watch::channel(false);
@@ -331,6 +358,13 @@ async fn run(
             .await
             {
                 Err(error) if lifecycle::is_identity_collision(error.as_ref()) => {
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    if options.du_managed {
+                        return Err(io::Error::other(
+                            "DU node identity collision; automatic rotation refused",
+                        )
+                        .into());
+                    }
                     match (vault, identity) {
                         (Some(vault), Some(identity)) => {
                             vault.replace_colliding_identity(home, &identity).await?
@@ -351,21 +385,29 @@ async fn run(
         Ok(())
     };
     tokio::pin!(daemon);
-    tokio::select! {
+    let result = tokio::select! {
         biased;
         _ = stop_signal => {
             stop.send_replace(true);
             // Accepted management writes keep the core alive until they finish.
             // Bound the remaining asynchronous teardown once all are drained.
             tokio::select! {
-                result = &mut daemon => return result,
-                _ = wait_for_drain.wait_for(|done| *done) => {}
-            }
-            match tokio::time::timeout(lifecycle::SHUTDOWN_TIMEOUT, daemon).await {
-                Ok(result) => result,
-                Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "shutdown timed out").into()),
+                result = &mut daemon => result,
+                _ = wait_for_drain.wait_for(|done| *done) => {
+                    match tokio::time::timeout(lifecycle::SHUTDOWN_TIMEOUT, daemon).await {
+                        Ok(result) => result,
+                        Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "shutdown timed out").into()),
+                    }
+                }
             }
         }
         result = &mut daemon => result,
+    };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if result.is_ok()
+        && let Some(generation) = du_generation
+    {
+        generation.complete()?;
     }
+    result
 }

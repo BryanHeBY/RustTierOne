@@ -572,7 +572,7 @@ impl PolicyRuleController {
             .map_err(|boxed| boxed.0)
     }
 
-    pub(crate) async fn remove(&self) {
+    pub(crate) async fn remove_checked(&self) -> io::Result<()> {
         let rules = {
             let mut state = self.inner.lock().await;
             state.status.active.enforced = false;
@@ -584,8 +584,14 @@ impl PolicyRuleController {
             state.rules.take()
         };
         if let Some(rules) = rules {
-            rules.remove().await;
+            rules.remove_checked().await?;
         }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn remove(&self) {
+        self.remove_checked().await.expect("owned policy removed");
     }
 }
 
