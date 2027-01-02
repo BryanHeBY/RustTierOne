@@ -4,6 +4,15 @@
 require_private_dir() {
     [ -d "$1" ] && [ ! -L "$1" ] && [ "$(stat -c '%u:%g:%a' "$1")" = 0:0:700 ]
 }
+# Only DU's shared traversal anchors may be 0711. Keep all native state,
+# readiness and revision-private paths under their existing strict checks.
+require_du_traversal_root() {
+    [ -d "$1" ] && [ ! -L "$1" ] || return 1
+    case "$(stat -c '%u:%g:%a' "$1")" in
+        "${2:-0}:${3:-0}:700"|"${2:-0}:${3:-0}:711") return 0 ;;
+        *) return 1 ;;
+    esac
+}
 require_private_file() {
     [ -f "$1" ] && [ ! -L "$1" ] && [ "$(stat -c '%u:%g:%a' "$1")" = 0:0:600 ]
 }

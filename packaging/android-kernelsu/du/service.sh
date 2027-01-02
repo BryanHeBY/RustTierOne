@@ -13,7 +13,15 @@ SUPERVISOR_PID_FILE="$STATE_DIR/ksu-supervisor.pid"
 while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done
 MARKER_DIR=/data/local/droidunit/ksu-readiness
 MARKER="$MARKER_DIR/rusttier-one-du-substrate.json"
-require_private_dir /data/local/droidunit && require_private_dir "$MARKER_DIR" || exit 1
+# DU creates the actual private directory. A provider started first may
+# briefly wait; an existing unsafe directory never authorizes publication.
+waits=0
+while require_absent "$MARKER_DIR"; do
+    [ "$waits" -lt 120 ] || exit 1
+    waits=$((waits+1))
+    sleep 1
+done
+require_du_traversal_root /data/local/droidunit && require_private_dir "$MARKER_DIR" || exit 1
 if [ -e "$MARKER" ] || [ -L "$MARKER" ]; then
     require_private_file "$MARKER" || exit 1
     rm -f "$MARKER"

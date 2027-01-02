@@ -9,7 +9,13 @@ REVISIONS=/data/local/droidunit/packages/rusttier-one-du/revisions
 hash="${REV##*/}"
 [ "${#hash}" -eq 64 ] || exit 1
 case "$hash" in *[!0123456789abcdef]*) exit 1;; esac
-for dir in /data/local/droidunit /data/local/droidunit/packages /data/local/droidunit/packages/rusttier-one-du "$REVISIONS" "$REV" "$REV/payload" "$BIN"; do
+# Pure V2 packages may require traversal of these shared ancestors.
+for dir in /data/local/droidunit /data/local/droidunit/packages; do
+    [ -d "$dir" ] && [ ! -L "$dir" ] || exit 1
+    case "$(stat -c '%u:%g:%a' "$dir")" in 0:0:700|0:0:711) ;; *) exit 1;; esac
+done
+# The V1 package and immutable revision keep the original private contract.
+for dir in /data/local/droidunit/packages/rusttier-one-du "$REVISIONS" "$REV" "$REV/payload" "$BIN"; do
     [ -d "$dir" ] && [ ! -L "$dir" ] && [ "$(stat -c '%u:%g:%a' "$dir")" = 0:0:700 ] || exit 1
 done
 manifest="$REV/manifest.json"

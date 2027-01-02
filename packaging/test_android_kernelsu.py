@@ -830,5 +830,29 @@ class AndroidDroidUnitPackagingTests(TestCase):
             self.assertNotEqual(subprocess.run(bad_args,capture_output=True).returncode,0)
 
 
+class ReadinessContractTests(TestCase):
+    def test_only_private_or_traverse_only_anchor(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp) / "state"
+            root.mkdir(mode=0o700)
+            def check(path, uid=os.getuid(), gid=os.getgid()):
+                return subprocess.run(
+                    ["sh", "-c", '. "$1"; require_du_traversal_root "$2" "$3" "$4"',
+                     "fixture", str(MODULE_DIR / "du/du-common.sh"), str(path), str(uid), str(gid)],
+                    capture_output=True, timeout=3).returncode
+            for mode in (0o700, 0o711):
+                root.chmod(mode)
+                self.assertEqual(check(root), 0)
+            for mode in (0o755, 0o710, 0o713, 0o777):
+                root.chmod(mode)
+                self.assertNotEqual(check(root), 0)
+            root.chmod(0o711)
+            self.assertNotEqual(check(root, uid=os.getuid()+1), 0)
+            self.assertNotEqual(check(root, gid=os.getgid()+1), 0)
+            link = Path(tmp) / "link"
+            link.symlink_to(root, target_is_directory=True)
+            self.assertNotEqual(check(link), 0)
+
+
 if __name__ == "__main__":
     main()

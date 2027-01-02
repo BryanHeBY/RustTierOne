@@ -27,6 +27,8 @@ dirs=[state,state/'trust',state/'ksu-readiness',mod,pending,sockdir,sockdir/'du-
 if not a.fresh_no_standalone:dirs += [rt,old,old/'bin']
 for p in dirs:
     p.mkdir(mode=0o700);p.chmod(0o700)
+# Mixed V1/V2 host: the shared anchor is traversal only, not readable.
+state.chmod(0o711)
 sockdir.chmod(0o750)
 (root/'packages.list').write_text('')
 with zipfile.ZipFile(a.fixture_native_zip) as z:
@@ -164,6 +166,7 @@ try:
         assert (rt/'droidunit.generation').is_file();assert (sockdir/'du-ready/ready.sock').stat().st_mode & 0o777==0o600
         assert all('lookup 250' in line for line in rules())
     wait(lambda:sock.exists());cli('package','install',one)
+    (state/'packages').chmod(0o711)
     # Even with an already-valid attestation, enabling old must block a new
     # owned DU spawn. Stop the failed desired attempt before restoring disable.
     if not a.fresh_no_standalone:

@@ -34,6 +34,10 @@ module disabled as an optional convenient KSU toggle fallback, or remove it
 while RT is stopped and after preserving the exact ZIP and state. Never install
 thin with same ID. The new thin lives at `/data/adb/modules/rusttier-one-du-substrate`;
 its boot marker is `/data/local/droidunit/ksu-readiness/rusttier-one-du-substrate.json`.
+The DU shared state and package anchors may be root-owned traversal-only
+(`0711`) or private (`0700`); the readiness directory and marker stay
+`0700` and `0600` respectively. The provider waits for the DU-created
+private readiness directory. All native state and V1 revision checks are unchanged.
 The signed DU manifest depends only on that distinct thin ID. The old full ZIP
 and native wrapper remain untouched if retained; new wrapper is under the new
 substrate `bin/`.
