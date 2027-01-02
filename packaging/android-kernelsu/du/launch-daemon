@@ -14,9 +14,18 @@ for dir in /data/local/droidunit /data/local/droidunit/packages; do
     [ -d "$dir" ] && [ ! -L "$dir" ] || exit 1
     case "$(stat -c '%u:%g:%a' "$dir")" in 0:0:700|0:0:711) ;; *) exit 1;; esac
 done
-# The V1 package and immutable revision keep the original private contract.
-for dir in /data/local/droidunit/packages/rusttier-one-du "$REVISIONS" "$REV" "$REV/payload" "$BIN"; do
-    [ -d "$dir" ] && [ ! -L "$dir" ] && [ "$(stat -c '%u:%g:%a' "$dir")" = 0:0:700 ] || exit 1
+# Package and revision anchors retain their private root-owned contract.
+for dir in /data/local/droidunit/packages/rusttier-one-du "$REVISIONS" "$REV"; do
+    [ -d "$dir" ] && [ ! -L "$dir" ] && [ "$(stat -c '%u:%g:%a' "$dir")" = 0:0:700 ] || { echo "RT launch: invalid private anchor: $dir" >&2; exit 1; }
+done
+# DU seals newly installed payload directories to root-owned 0500. Existing
+# V1 revisions may retain private 0700; neither permits group/other access.
+for dir in "$REV/payload" "$BIN"; do
+    [ -d "$dir" ] && [ ! -L "$dir" ] || { echo "RT launch: invalid payload directory: $dir" >&2; exit 1; }
+    case "$(stat -c '%u:%g:%a' "$dir")" in
+        0:0:500|0:0:700) ;;
+        *) echo "RT launch: invalid payload ownership or mode: $dir" >&2; exit 1 ;;
+    esac
 done
 manifest="$REV/manifest.json"
 [ -f "$manifest" ] && [ ! -L "$manifest" ] && [ "$(stat -c '%u:%g:%a' "$manifest")" = 0:0:400 ] || exit 1
